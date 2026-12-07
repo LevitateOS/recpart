@@ -67,8 +67,9 @@ enum ExecutionAction {
     /// Wait for the kernel to expose exactly the planned partitions of the
     /// target disk. Runs once, after the new table is written and udev settled.
     VerifyPartitions,
-    /// Create the mount point and mount the device there.
-    Mount { device: String, target: PathBuf },
+    /// Create the mount point and mount the device there, with `options`
+    /// (`-o`) when there are any.
+    Mount { device: String, target: PathBuf, options: Option<String> },
     /// Activate a swap device or file (recfstab writes its fstab entry from /proc/swaps).
     Swapon { target: String },
 }
@@ -112,7 +113,7 @@ pub fn execute_plan(plan: &PartitionPlan, opts: &ApplyOptions) -> Result<ApplyRe
     let mounted: Vec<MountMapping> = actions
         .iter()
         .filter_map(|action| match action {
-            ExecutionAction::Mount { device, target } => Some(MountMapping {
+            ExecutionAction::Mount { device, target, .. } => Some(MountMapping {
                 path: target.to_string_lossy().to_string(),
                 device: device.clone(),
             }),
@@ -347,9 +348,14 @@ fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<Execution
         }
     };
     for part in mounted {
+        // The ESP is private (umask=0077), so local users cannot read kernels,
+        // initramfs images or loader/random-seed; recfstab writes the same option.
+        let esp = part.filesystem == Filesystem::Vfat
+            && matches!(part.mountpoint.as_str(), "/boot" | "/efi" | "/boot/efi");
         actions.push(ExecutionAction::Mount {
             device: partition_device(&plan.disk.path, part.index.into()),
             target: in_sysroot(&part.mountpoint),
+            options: esp.then(|| "umask=0077".to_string()),
         });
     }
 
@@ -436,11 +442,15 @@ fn run_action(
             record.status = Some(0);
             record.stdout = Some(found.join(" "));
         }
-        ExecutionAction::Mount { device, target } => {
+        ExecutionAction::Mount { device, target, options } => {
             fs::create_dir_all(target).map_err(|err| {
                 fail(Phase::Mount, format!("'{}' can be created", target.display()), err.to_string())
             })?;
-            let output = Command::new("mount")
+            let mut mount = Command::new("mount");
+            if let Some(options) = options {
+                mount.arg("-o").arg(options);
+            }
+            let output = mount
                 .arg(device)
                 .arg(target)
                 .output()
@@ -574,10 +584,16 @@ impl ExecutionAction {
         match self {
             ExecutionAction::Run { program, args, .. } => (program.clone(), args.clone()),
             ExecutionAction::VerifyPartitions => ("verify-partitions".to_string(), Vec::new()),
-            ExecutionAction::Mount { device, target } => (
-                "mount".to_string(),
-                vec![device.clone(), target.to_string_lossy().to_string()],
-            ),
+            ExecutionAction::Mount { device, target, options } => {
+                let mut args = Vec::new();
+                if let Some(options) = options {
+                    args.push("-o".to_string());
+                    args.push(options.clone());
+                }
+                args.push(device.clone());
+                args.push(target.to_string_lossy().to_string());
+                ("mount".to_string(), args)
+            }
             ExecutionAction::Swapon { target } => ("swapon".to_string(), vec![target.clone()]),
         }
     }
