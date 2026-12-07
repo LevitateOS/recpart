@@ -6,8 +6,8 @@ pub const PLAN_SCHEMA_VERSION: u32 = 1;
 pub const APPLY_SCHEMA_VERSION: u32 = 2;
 pub const HANDOFF_SCHEMA_VERSION: u32 = 2;
 pub const ERROR_SCHEMA_VERSION: u32 = 1;
-pub const DISK_LIST_SCHEMA_VERSION: u32 = 1;
-pub const INSPECT_SCHEMA_VERSION: u32 = 1;
+pub const DISK_LIST_SCHEMA_VERSION: u32 = 2;
+pub const INSPECT_SCHEMA_VERSION: u32 = 2;
 
 /// The `--confirm` value destructive apply requires.
 pub const CONFIRM_TOKEN: &str = "DESTROY";
@@ -53,6 +53,11 @@ pub struct DiskInventory {
     pub rotational: bool,
     pub removable: bool,
     pub read_only: bool,
+    /// The live system's installer medium: the disk, or one of its partitions,
+    /// holds the mount at the live medium's directory. It is in use and cannot
+    /// be the install target (`apply` refuses a disk with mounted partitions).
+    #[serde(default)]
+    pub install_medium: bool,
 }
 
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]

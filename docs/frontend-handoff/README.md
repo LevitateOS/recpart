@@ -12,8 +12,12 @@ This directory defines the backend contract frontend/TUI consumers should use.
 ## Runtime Flows
 
 1. `list-disks` flow:
-- Request disk inventory (`recpart list-disks --json`)
-- Render selectable disk cards from backend-provided metadata
+- Request disk inventory (`recpart list-disks --json`; `--all` adds loop and
+  zram devices, which are left out by default)
+- Render selectable disk cards from backend-provided metadata. A disk with
+  `install_medium: true` holds the live installer medium: show it, say it is in
+  use and cannot be the target, and do not offer it unless the user asked for
+  everything (`recpart apply` refuses it anyway, because it is mounted)
 
 2. `inspect` flow (manual layouts):
 - Request the disk's table, partitions and free gaps (`recpart inspect --disk <disk> --json`)

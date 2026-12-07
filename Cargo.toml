@@ -13,6 +13,7 @@ clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 target-root = { path = "../recstrap/target-root" }
+recinit = { path = "../recinit", default-features = false }
 libc = { workspace = true }
 schemars = { workspace = true, optional = true }
 ts-rs = { workspace = true, optional = true }

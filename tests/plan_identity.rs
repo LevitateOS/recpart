@@ -40,7 +40,7 @@ fn error_json(output: &Output, code: &str) -> Value {
 /// of an older recpart (no `signatures` field).
 fn gpt_inventory() -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "disk": {
             "path": DISK,
             "size_bytes": 64 * 1024 * MIB,

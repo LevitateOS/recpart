@@ -3,6 +3,11 @@
   "$defs": {
     "DiskInventory": {
       "properties": {
+        "install_medium": {
+          "default": false,
+          "description": "The live system's installer medium: the disk, or one of its partitions,\nholds the mount at the live medium's directory. It is in use and cannot\nbe the install target (`apply` refuses a disk with mounted partitions).",
+          "type": "boolean"
+        },
         "logical_sector_bytes": {
           "format": "uint32",
           "minimum": 0,

@@ -172,6 +172,22 @@ pub fn resolve_layout_request(
             if let Some(root_b) = request.root_b_size_mb {
                 resolved.root_b_size_mb = Some(validate_positive("root_b_size_mb", root_b)?);
             }
+            // Root B is a copy of root A and must be exactly its size (the root B
+            // check in `slot` refuses anything else): one size given is both.
+            match (request.root_a_size_mb, request.root_b_size_mb) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(RecpartError::new(
+                        ErrorCode::PlanGeneration,
+                        "policy",
+                        "root A and root B are the same size: root B is a copy of root A".to_string(),
+                        format!("root_a_size_mb={a} root_b_size_mb={b}"),
+                        "Give both slots the same size (root_a_size_mb and root_b_size_mb), or give only one: the other takes it.".to_string(),
+                    ));
+                }
+                (Some(_), None) => resolved.root_b_size_mb = resolved.root_a_size_mb,
+                (None, Some(_)) => resolved.root_a_size_mb = resolved.root_b_size_mb,
+                _ => {}
+            }
             if let Some(state) = request.state_size_mb {
                 let state = validate_positive("state_size_mb", state)?;
                 if state < DEFAULT_AB_MIN_STATE_MB {

@@ -28,8 +28,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Enumerate candidate target disks.
-    ListDisks,
+    /// Enumerate candidate target disks (loop devices are left out; --all lists them).
+    ListDisks(ListDisksArgs),
     /// Show a disk's partition table, partitions (filesystem, used space,
     /// mounts) and free gaps.
     Inspect(InspectArgs),
@@ -38,6 +38,13 @@ pub enum Commands {
     /// Partition, format and mount the target (requires --confirm DESTROY).
     #[command(after_help = "Preview first:\n  recpart apply --disk /dev/sda --mode ab --dry-run\n\nTo bind apply to a reviewed plan:\n  recpart plan --disk /dev/sda --mode ab --json > plan.json\n  recpart apply --disk /dev/sda --mode ab --expect plan.json --confirm DESTROY\n\nUse the same disk, mode, sizes and --layout for both commands. DESTROY authorizes\nthe changes listed in the plan, including deletion and formatting.")]
     Apply(ApplyArgs),
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct ListDisksArgs {
+    /// List every whole disk lsblk reports, loop and zram devices included
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -113,15 +120,15 @@ pub fn to_json<T: Serialize>(value: &T) -> String {
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::ListDisks => run_list_disks(cli.json),
+        Commands::ListDisks(args) => run_list_disks(args.all, cli.json),
         Commands::Inspect(args) => run_inspect(args, cli.json),
         Commands::Plan(args) => run_plan(args, cli.json),
         Commands::Apply(args) => run_apply(args, cli.json),
     }
 }
 
-fn run_list_disks(json: bool) -> Result<()> {
-    let inventory = list_disk_inventory()?;
+fn run_list_disks(all: bool, json: bool) -> Result<()> {
+    let inventory = list_disk_inventory(all)?;
 
     if json {
         println!("{}", to_json(&inventory));
@@ -129,6 +136,9 @@ fn run_list_disks(json: bool) -> Result<()> {
         println!("recpart candidate disks");
         if inventory.disks.is_empty() {
             println!("  No candidate disks found. Check that the target disk is connected and visible to lsblk.");
+            if !all {
+                println!("  Loop devices are left out; recpart list-disks --all lists them too.");
+            }
         }
         for disk in &inventory.disks {
             println!("  {}", disk.target.path.display());
@@ -143,6 +153,9 @@ fn run_list_disks(json: bool) -> Result<()> {
                 if disk.read_only { "yes" } else { "no" }
             );
             println!("    serial: {} | removable: {}", disk.serial, if disk.removable { "yes" } else { "no" });
+            if disk.install_medium {
+                println!("    installer medium (in use, cannot be the target)");
+            }
         }
         if !inventory.disks.is_empty() {
             println!("\nNext: recpart inspect --disk <DEVICE> to check a disk's existing partitions.");

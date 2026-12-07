@@ -231,6 +231,16 @@ prints intended changes without modifying disk state.
 - `recpart plan`
 - `recpart apply`
 
+**REQ-CLI-002**: `list-disks` MUST leave out loop and zram devices unless
+`--all` is given, and MUST mark the disk that holds the live installer medium
+(`install_medium`) instead of hiding it. `inspect`, `plan` and `apply` MUST
+still accept loop devices.
+
+**REQ-CLI-003**: The root B check (`recpart::slot`) MUST only read: root B is
+on root A's disk, has the GPT Linux filesystem type and root A's exact size.
+`recsetup` and `recab init` use it; its refusal names what the partition holds,
+the partitions that pass, and the override `--slot-b-erase <PARTUUID>`.
+
 ### 7.2 Mode Flags
 
 **REQ-CLI-010**: CLI MUST accept mode selection as `ab|mutable`.

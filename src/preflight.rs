@@ -62,7 +62,12 @@ impl LsblkDisk {
         matches!(self.dev_type.as_str(), "disk" | "loop")
     }
 
-    fn into_inventory(self) -> DiskInventory {
+    /// `medium`: the whole disk behind the installer medium (`install_medium_disk`),
+    /// read once by the caller for all disks.
+    fn into_inventory(self, medium: Option<&str>) -> DiskInventory {
+        let install_medium = medium.is_some_and(|disk| {
+            self.path.file_name().is_some_and(|name| name.to_string_lossy() == disk)
+        });
         let known = |value: Option<String>| {
             value
                 .map(|v| v.trim().to_string())
@@ -77,6 +82,7 @@ impl LsblkDisk {
             vendor: known(self.vendor),
             serial: known(self.serial),
             transport: known(self.tran),
+            install_medium,
             target: DiskTarget {
                 path: self.path,
                 size_bytes: self.size,
@@ -436,7 +442,7 @@ pub(crate) fn query_disk(path: &Path) -> Result<DiskInventory> {
             "Check the disk with 'lsblk -o PATH,LOG-SEC'; recpart needs a power of two of at least 512 bytes.",
         ));
     }
-    Ok(disk.into_inventory())
+    Ok(disk.into_inventory(install_medium_disk().as_deref()))
 }
 
 /// A logical sector size recpart can plan with.
@@ -448,22 +454,50 @@ pub fn query_disk_target(path: &Path) -> Result<DiskTarget> {
     Ok(query_disk(path)?.target)
 }
 
-/// Whole disks that can be installed to (zram swap devices are left out).
-pub fn list_disk_inventory() -> Result<DiskListResult> {
+/// Whole disks that can be installed to. Loop devices (the live system's own
+/// image files) and zram swap devices are left out unless `all` is set; the
+/// disk that holds the installer medium is listed, marked `install_medium`.
+pub fn list_disk_inventory(all: bool) -> Result<DiskListResult> {
+    let medium = install_medium_disk();
     let mut disks: Vec<DiskInventory> = lsblk_disks(None)?
         .into_iter()
         .filter(LsblkDisk::is_whole_disk)
+        .filter(|disk| all || disk.dev_type != "loop")
         .filter(|disk| {
-            !disk
+            all || !disk
                 .path
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with("zram"))
         })
-        .map(LsblkDisk::into_inventory)
+        .map(|disk| disk.into_inventory(medium.as_deref()))
         .collect();
     disks.sort_by(|a, b| a.target.path.cmp(&b.target.path));
     Ok(DiskListResult {
         schema_version: DISK_LIST_SCHEMA_VERSION,
         disks,
     })
+}
+
+/// The kernel name of the whole disk that holds the block device `device`
+/// (a partition's parent in sysfs, or the device itself).
+pub fn whole_disk_name(device: &Path) -> Option<String> {
+    let name = fs::canonicalize(device).ok()?.file_name()?.to_string_lossy().into_owned();
+    let entry = Path::new(SYS_BLOCK).join(&name);
+    if entry.join("partition").is_file() {
+        let parent = fs::canonicalize(&entry).ok()?;
+        return Some(parent.parent()?.file_name()?.to_string_lossy().into_owned());
+    }
+    Some(name)
+}
+
+/// The whole disk that backs the live system's installer medium (the mount
+/// at the live medium's directory), when there is one.
+fn install_medium_disk() -> Option<String> {
+    let table = target_root::mount_table().ok()?;
+    let mount = table
+        .iter()
+        .rev()
+        .find(|m| m.mount_point == Path::new(recinit::live::LIVE_MEDIA_DIR))?;
+    mount.source.starts_with('/').then_some(())?;
+    whole_disk_name(Path::new(&mount.source))
 }

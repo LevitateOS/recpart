@@ -9,6 +9,7 @@ pub mod manual;
 pub mod plan;
 pub mod policy;
 pub mod preflight;
+pub mod slot;
 pub mod types;
 
 pub use types::{
