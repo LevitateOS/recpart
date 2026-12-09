@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
 
-pub const PLAN_SCHEMA_VERSION: u32 = 1;
-pub const APPLY_SCHEMA_VERSION: u32 = 2;
-pub const HANDOFF_SCHEMA_VERSION: u32 = 2;
+pub const PLAN_SCHEMA_VERSION: u32 = 2;
+pub const APPLY_SCHEMA_VERSION: u32 = 3;
+pub const HANDOFF_SCHEMA_VERSION: u32 = 3;
 pub const ERROR_SCHEMA_VERSION: u32 = 1;
 pub const DISK_LIST_SCHEMA_VERSION: u32 = 2;
 pub const INSPECT_SCHEMA_VERSION: u32 = 2;
@@ -121,6 +121,45 @@ pub struct PartitionTemplate {
     pub mountpoint: String,
 }
 
+/// What an encrypted install encrypts: every listed role is one LUKS2
+/// container, opened at boot after one passphrase. `None`: a plain install,
+/// which behaves exactly as before.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptionPlan {
+    /// Always `luks2`.
+    pub format: String,
+    /// A/B: root A, root B and state, in that order; mutable: root.
+    pub roles: Vec<Role>,
+}
+
+/// The LUKS2 format: the only one an encrypted install uses.
+pub const ENCRYPTION_FORMAT: &str = "luks2";
+
+/// The roles an encrypted install of `mode` encrypts, in slot order.
+pub fn encrypted_roles(mode: InstallMode) -> &'static [Role] {
+    match mode {
+        InstallMode::Ab => &[Role::RootA, Role::RootB, Role::State],
+        InstallMode::Mutable => &[Role::Root],
+    }
+}
+
+impl Role {
+    /// The LUKS header label of an encrypted partition of this role
+    /// (`LUKS_ROOT_A`): different from the filesystem's own label, so
+    /// `blkid -t LABEL=<role label>` names exactly the open filesystem.
+    pub fn luks_label(self) -> Option<&'static str> {
+        Some(match self {
+            Role::Efi => return None,
+            Role::Root => "LUKS_ROOT",
+            Role::RootA => "LUKS_ROOT_A",
+            Role::RootB => "LUKS_ROOT_B",
+            Role::State => "LUKS_STATE",
+            Role::Home | Role::Swap | Role::Other => return None,
+        })
+    }
+}
+
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionPlan {
@@ -163,6 +202,9 @@ pub struct PartitionPlan {
     /// when the plan keeps the table.
     #[serde(default)]
     pub erased_signatures: Vec<DiskSignature>,
+    /// The LUKS2 containers an encrypted install makes (`None`: plain).
+    #[serde(default)]
+    pub encryption: Option<EncryptionPlan>,
 }
 
 /// Partition sizes the caller asked for; unset sizes take the policy default.
@@ -225,6 +267,17 @@ pub struct ModeContext {
     pub slot_b_device: Option<String>,
 }
 
+/// One LUKS2 container the install made: the partition and its open mapping.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedDevice {
+    pub role: Role,
+    pub partition: String,
+    /// The open mapping (`/dev/mapper/luks-<partuuid>`), mounted instead
+    /// of the partition.
+    pub mapper: String,
+}
+
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffPayload {
@@ -237,6 +290,13 @@ pub struct HandoffPayload {
     /// find them.
     #[serde(default)]
     pub swaps: Vec<String>,
+    /// The LUKS2 containers, in the plan's role order (empty when plain).
+    #[serde(default)]
+    pub devices: Vec<EncryptedDevice>,
+    /// The disk key recpart made (A/B only), for `recab init --disk-key`;
+    /// `None` on a plain or mutable install.
+    #[serde(default)]
+    pub key_file: Option<String>,
 }
 
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -274,6 +334,22 @@ pub struct ApplyResult {
     /// the live-disk checks behind `warnings` did not run.
     #[serde(default)]
     pub disk_checks_skipped: bool,
+    /// The LUKS2 containers apply made and the recovery key (`None`: plain).
+    #[serde(default)]
+    pub encryption: Option<ApplyEncryption>,
+}
+
+/// What an encrypted apply made: the recovery key is shown once, at the end
+/// of apply, and stored nowhere.
+#[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyEncryption {
+    /// The recovery key: 64 modhex letters, typed without spaces at boot.
+    pub recovery_key: String,
+    /// The disk key (A/B only), kept for `recab init --disk-key`.
+    pub key_file: Option<String>,
+    /// The containers, in the plan's role order.
+    pub devices: Vec<EncryptedDevice>,
 }
 
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -592,4 +668,13 @@ pub struct PartitionChange {
     pub role: Option<Role>,
     /// Where the installed system mounts it (`None`: not mounted).
     pub mountpoint: Option<String>,
+    /// This partition holds a LUKS2 container apply makes, mounted by its
+    /// mapping (`part_uuid` below) instead of the partition itself.
+    #[serde(default)]
+    pub encrypted: bool,
+    /// The GPT partition GUID apply writes for an encrypted `Created`
+    /// partition (its PARTUUID afterwards), or the one an encrypted
+    /// formatted partition already has; `None` when plain.
+    #[serde(default)]
+    pub part_uuid: Option<String>,
 }

@@ -48,6 +48,9 @@ pub enum ErrorCode {
     SwapFailed = 26,
     /// The confirmed plan (`apply --expect`) is unreadable or not a recpart plan document.
     InvalidExpectedPlan = 27,
+    /// The passphrase is empty, too short, or its file is unreadable or
+    /// holds more than one line.
+    InvalidPassphrase = 28,
 }
 
 impl ErrorCode {
@@ -76,6 +79,7 @@ impl ErrorCode {
         ErrorCode::ResizeFailed,
         ErrorCode::SwapFailed,
         ErrorCode::InvalidExpectedPlan,
+        ErrorCode::InvalidPassphrase,
     ];
 
     pub fn exit_status(self) -> u8 {

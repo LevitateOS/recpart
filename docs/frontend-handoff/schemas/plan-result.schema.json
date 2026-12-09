@@ -92,6 +92,27 @@
       ],
       "type": "object"
     },
+    "EncryptionPlan": {
+      "description": "What an encrypted install encrypts: every listed role is one LUKS2\ncontainer, opened at boot after one passphrase. `None`: a plain install,\nwhich behaves exactly as before.",
+      "properties": {
+        "format": {
+          "description": "Always `luks2`.",
+          "type": "string"
+        },
+        "roles": {
+          "description": "A/B: root A, root B and state, in that order; mutable: root.",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "format",
+        "roles"
+      ],
+      "type": "object"
+    },
     "Filesystem": {
       "description": "The filesystems recpart creates. Each serializes as its blkid name.",
       "enum": [
@@ -459,6 +480,11 @@
         "device": {
           "type": "string"
         },
+        "encrypted": {
+          "default": false,
+          "description": "This partition holds a LUKS2 container apply makes, mounted by its\nmapping (`part_uuid` below) instead of the partition itself.",
+          "type": "boolean"
+        },
         "mountpoint": {
           "description": "Where the installed system mounts it (`None`: not mounted).",
           "type": [
@@ -470,6 +496,14 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "part_uuid": {
+          "default": null,
+          "description": "The GPT partition GUID apply writes for an encrypted `Created`\npartition (its PARTUUID afterwards), or the one an encrypted\nformatted partition already has; `None` when plain.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "role": {
           "anyOf": [
@@ -710,6 +744,18 @@
       "default": "",
       "description": "The serial of the disk the plan was made for (`inspect`'s\n`disk.serial`): with `disk` and `table_id`, it names the disk\n`apply --expect` must still find.",
       "type": "string"
+    },
+    "encryption": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EncryptionPlan"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The LUKS2 containers an encrypted install makes (`None`: plain)."
     },
     "erased_signatures": {
       "default": [],

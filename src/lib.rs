@@ -6,6 +6,7 @@ pub mod exec;
 pub mod handoff;
 pub mod inspect;
 pub mod manual;
+pub mod passphrase;
 pub mod plan;
 pub mod policy;
 pub mod preflight;

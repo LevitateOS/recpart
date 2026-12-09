@@ -86,6 +86,31 @@ pub struct PlanArgs {
     /// the disk (plan and dry-run only).
     #[arg(long, value_name = "FILE")]
     pub inventory: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub encrypt: EncryptArgs,
+}
+
+/// Disk encryption (LUKS2): every Linux partition but the ESP becomes one
+/// LUKS2 container, opened at boot after one passphrase. Without `--encrypt`
+/// the install is plain, exactly as before.
+#[derive(Debug, Clone, Parser)]
+pub struct EncryptArgs {
+    /// Encrypt the installed partitions (LUKS2): A/B encrypts root A, root
+    /// B and /var; mutable encrypts the one root.
+    #[arg(long)]
+    pub encrypt: bool,
+
+    /// Read the passphrase from FILE (its first line) instead of asking on
+    /// the terminal. The passphrase never appears on a command line or in
+    /// JSON; this file is the only way to pass one without a terminal.
+    #[arg(long, value_name = "FILE")]
+    pub passphrase_file: Option<PathBuf>,
+
+    /// Accept a passphrase shorter than 8 characters (an empty one is still
+    /// refused: cryptsetup cannot unlock with it at the boot prompt).
+    #[arg(long)]
+    pub short_passphrase: bool,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -238,6 +263,15 @@ fn run_plan(args: PlanArgs, json: bool) -> Result<()> {
         println!("recpart plan");
         println!("  Preview only: no changes made.");
         println!("  mode: {}", plan.mode);
+        if let Some(encryption) = &plan.encryption {
+            let roles = encryption
+                .roles
+                .iter()
+                .map(|r| r.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  encryption: luks2 ({roles})");
+        }
         println!("  disk: {}", plan.disk.path.display());
         println!("  size: {} ({} bytes)", human_size(plan.disk.size_bytes), plan.disk.size_bytes);
         println!("  serial: {}", plan.disk_serial);
@@ -334,9 +368,15 @@ fn inventory_of(disk: &std::path::Path, recorded: Option<&std::path::Path>) -> R
 
 fn plan_for(args: &PlanArgs) -> Result<crate::types::PartitionPlan> {
     let inventory = inventory_of(&args.disk, args.inventory.as_deref())?;
+    // A passphrase file is checked now, so `plan` refuses a bad one before
+    // anything is reviewed; `plan` never asks on the terminal.
+    if let Some(path) = &args.encrypt.passphrase_file {
+        let passphrase = crate::passphrase::read_from_file(path)?;
+        crate::passphrase::validate(&passphrase, args.encrypt.short_passphrase)?;
+    }
     match &args.layout_file {
-        Some(path) => build_manual_plan(&inventory, args.mode, read_layout(path)?),
-        None => build_plan(&inventory, args.mode, args.layout.clone()),
+        Some(path) => build_manual_plan(&inventory, args.mode, read_layout(path)?, &args.encrypt),
+        None => build_plan(&inventory, args.mode, args.layout.clone(), &args.encrypt),
     }
 }
 
@@ -344,7 +384,7 @@ fn plan_for(args: &PlanArgs) -> Result<crate::types::PartitionPlan> {
 /// arguments alone, then the summary of the disk's partitions: a mismatch is
 /// reported at the first of these (then any other field) that differs.
 const IDENTITY_FIELDS: &[&str] = &["disk_serial", "disk", "table_id", "erased_signatures"];
-const ARGUMENT_FIELDS: &[&str] = &["mode", "layout_request", "manual_layout"];
+const ARGUMENT_FIELDS: &[&str] = &["mode", "layout_request", "manual_layout", "encryption"];
 
 /// `apply --expect`: the plan built from the disk now is the one the user
 /// confirmed, compared as JSON values (whitespace and key order aside).
@@ -432,7 +472,7 @@ fn check_expected_plan(plan: &PartitionPlan, path: &std::path::Path) -> Result<(
         }
     };
     let remediation = if ARGUMENT_FIELDS.contains(&field) {
-        "Pass apply the --mode, sizes and --layout the confirmed plan was made with, or confirm a new plan."
+        "Pass apply the --mode, sizes, --layout and --encrypt the confirmed plan was made with, or confirm a new plan."
     } else {
         "The disk changed since this plan was made: inspect it again and confirm a new plan."
     };
@@ -472,6 +512,7 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<()> {
             confirm_token: args.confirm,
             mount_root: args.mount_root,
         },
+        &args.plan.encrypt,
     )?;
 
     if json {
@@ -481,6 +522,20 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<()> {
         println!("  mode: {}", result.mode);
         println!("  disk: {}", result.disk.path.display());
         println!("  dry-run: {}", result.dry_run);
+        if plan.encryption.is_some() {
+            let roles = plan
+                .encryption
+                .as_ref()
+                .map(|e| {
+                    e.roles
+                        .iter()
+                        .map(|r| r.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            println!("  encryption: luks2 ({roles})");
+        }
         if result.dry_run {
             println!("  Preview only: no changes made; the install target below is not mounted by this run.");
         } else {
@@ -503,6 +558,18 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<()> {
         println!("\nInstall target: {}", result.handoff.install_target);
         for mount in &result.handoff.mount_map {
             println!("  {} <- {}", mount.path, mount.device);
+        }
+        if let Some(encryption) = &result.encryption {
+            use crate::passphrase::show_recovery_key;
+            let shown = show_recovery_key(encryption.recovery_key.as_bytes());
+            println!("\n+----------------------------------------------------------------------+");
+            println!("| Recovery key (type the letters without the spaces at the boot prompt): |");
+            println!("|   {shown}   |");
+            println!("+----------------------------------------------------------------------+");
+            println!("Write this recovery key down now and keep it away from the computer. It opens the disk if the passphrase is lost. It is not stored anywhere.");
+            if let Some(key_file) = &encryption.key_file {
+                println!("Disk key for 'recab init --disk-key': {key_file}");
+            }
         }
     }
 

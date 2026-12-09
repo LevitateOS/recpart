@@ -1,10 +1,12 @@
 use crate::error::{ErrorCode, RecpartError, Result};
+use crate::passphrase::new_guid;
 use crate::policy::{build_templates, remaining_min_mb, resolve_layout_request};
 use crate::manual::state_of;
 use crate::types::{
-    ChangeKind, InspectResult, InstallMode, LayoutRequest, PartitionChange, PartitionPlan,
-    PartitionState, PartitionTemplate, PLAN_SCHEMA_VERSION,
+    ChangeKind, EncryptionPlan, InspectResult, InstallMode, LayoutRequest, PartitionChange,
+    PartitionPlan, PartitionState, PartitionTemplate, Role, ENCRYPTION_FORMAT, PLAN_SCHEMA_VERSION, encrypted_roles,
 };
+use crate::cli::EncryptArgs;
 use std::path::Path;
 
 use crate::policy::MIB as MB;
@@ -15,6 +17,7 @@ pub fn build_plan(
     inventory: &InspectResult,
     mode: InstallMode,
     layout_request: LayoutRequest,
+    encrypt: &EncryptArgs,
 ) -> Result<PartitionPlan> {
     let disk = inventory.disk.target.clone();
     let resolved_layout = resolve_layout_request(mode, &layout_request)?;
@@ -35,8 +38,9 @@ pub fn build_plan(
         ));
     }
 
-    let sfdisk_script = build_sfdisk_script(&partitions);
-    let summary = template_summary(inventory, &partitions);
+    let encryption = encrypted_plan(mode, encrypt);
+    let summary = template_summary(inventory, &partitions, encryption.as_ref())?;
+    let sfdisk_script = sfdisk_script_for(&partitions, &summary);
 
     Ok(PartitionPlan {
         schema_version: PLAN_SCHEMA_VERSION,
@@ -53,12 +57,35 @@ pub fn build_plan(
         disk_serial: inventory.disk.serial.clone(),
         table_id: inventory.table_id.clone(),
         erased_signatures: inventory.signatures.clone(),
+        encryption,
     })
+}
+
+/// The plan's encryption, or `None` for a plain install.
+fn encrypted_plan(mode: InstallMode, encrypt: &EncryptArgs) -> Option<EncryptionPlan> {
+    encrypt.encrypt.then(|| EncryptionPlan {
+        format: ENCRYPTION_FORMAT.to_string(),
+        roles: encrypted_roles(mode).to_vec(),
+    })
+}
+
+/// Whether `role` is encrypted under `encryption`.
+fn is_encrypted(encryption: Option<&EncryptionPlan>, role: Option<Role>) -> bool {
+    match (encryption, role) {
+        (Some(plan), Some(role)) => plan.roles.contains(&role),
+        _ => false,
+    }
 }
 
 /// A template erases every partition on the disk and creates its own, one
 /// after another from 1 MiB, the last taking the rest (as sfdisk places them).
-fn template_summary(inventory: &InspectResult, partitions: &[PartitionTemplate]) -> Vec<PartitionChange> {
+/// An encrypted partition's GUID is assigned here, so its PARTUUID (and its
+/// mapping name) is known before apply runs.
+fn template_summary(
+    inventory: &InspectResult,
+    partitions: &[PartitionTemplate],
+    encryption: Option<&EncryptionPlan>,
+) -> Result<Vec<PartitionChange>> {
     let sector = u64::from(inventory.disk.target.logical_sector_bytes);
     let (mut start, end) = crate::inspect::new_gpt_usable(inventory.disk.target.size_bytes, sector);
     let erased = inventory.partitions.iter().map(|part| PartitionChange {
@@ -69,6 +96,8 @@ fn template_summary(inventory: &InspectResult, partitions: &[PartitionTemplate])
         after: None,
         role: None,
         mountpoint: None,
+        encrypted: false,
+        part_uuid: None,
     });
     let mut created = Vec::new();
     for part in partitions {
@@ -77,6 +106,9 @@ fn template_summary(inventory: &InspectResult, partitions: &[PartitionTemplate])
             .map(|mb| u64::from(mb) * MB)
             // sfdisk ends the last partition on a 1 MiB boundary.
             .unwrap_or_else(|| crate::inspect::align_down(end, MB).saturating_sub(start));
+        let role = crate::types::Role::from_template_name(&part.name);
+        let encrypted = is_encrypted(encryption, role);
+        let part_uuid = encrypted.then(new_guid).transpose()?;
         created.push(PartitionChange {
             number: u32::from(part.index),
             device: partition_device(&inventory.disk.target.path, part.index.into()),
@@ -88,29 +120,49 @@ fn template_summary(inventory: &InspectResult, partitions: &[PartitionTemplate])
                 filesystem: Some(part.filesystem.as_str().to_string()),
                 fs_label: Some(part.label.clone()),
             }),
-            role: crate::types::Role::from_template_name(&part.name),
+            role,
             mountpoint: (part.mountpoint != crate::policy::NOT_MOUNTED).then(|| part.mountpoint.clone()),
+            encrypted,
+            part_uuid,
         });
         start += size;
     }
-    erased.chain(created).collect()
+    Ok(erased.chain(created).collect())
 }
 
-pub fn build_sfdisk_script(partitions: &[PartitionTemplate]) -> String {
+/// The sfdisk script for the template's `partitions`, with the GPT partition
+/// GUIDs `summary` assigned: a plain install's script is exactly as before
+/// (no `uuid=`), an encrypted one pins its containers' GUIDs, which pins
+/// their PARTUUIDs, which names their LUKS mappings before apply runs.
+pub fn sfdisk_script_for(partitions: &[PartitionTemplate], summary: &[PartitionChange]) -> String {
     let mut lines = Vec::with_capacity(partitions.len() + 1);
     lines.push("label: gpt".to_string());
 
     for part in partitions {
-        let line = match part.size_mb {
+        let mut line = match part.size_mb {
             Some(size_mb) => format!(",{size_mb}M,{}", part.gpt_type),
             None => format!(",,{}", part.gpt_type),
         };
+        let uuid = summary.iter().find_map(|c| {
+            (c.change == ChangeKind::Created && c.number == u32::from(part.index) && c.encrypted)
+                .then_some(c.part_uuid.as_deref())
+                .flatten()
+        });
+        if let Some(uuid) = uuid {
+            line.push_str(",uuid=");
+            line.push_str(uuid);
+        }
         lines.push(line);
     }
 
     let mut script = lines.join("\n");
     script.push('\n');
     script
+}
+
+/// Backwards-compatible script builder without pinned GUIDs (plain installs).
+pub fn build_sfdisk_script(partitions: &[PartitionTemplate]) -> String {
+    sfdisk_script_for(partitions, &[])
 }
 
 pub fn partition_device(disk: &Path, index: u32) -> String {
@@ -125,5 +177,30 @@ pub fn partition_device(disk: &Path, index: u32) -> String {
         format!("{base}p{index}")
     } else {
         format!("{base}{index}")
+    }
+}
+
+/// The mapper name of an encrypted partition: `luks-<partuuid>`, lower case.
+/// Any tool derives it from the PARTUUID without reading anything else.
+pub fn mapper_name(part_uuid: &str) -> String {
+    format!("luks-{}", part_uuid.to_ascii_lowercase())
+}
+
+/// The open mapping's device node.
+pub fn mapper_device(part_uuid: &str) -> String {
+    format!("/dev/mapper/{}", mapper_name(part_uuid))
+}
+
+/// The device apply formats and mounts for `change`: the open mapping for an
+/// encrypted partition, the partition itself otherwise.
+pub fn format_device(change: &PartitionChange) -> String {
+    if change.encrypted {
+        change
+            .part_uuid
+            .as_deref()
+            .map(mapper_device)
+            .unwrap_or_else(|| change.device.clone())
+    } else {
+        change.device.clone()
     }
 }

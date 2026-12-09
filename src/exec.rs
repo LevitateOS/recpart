@@ -1,6 +1,7 @@
 use crate::error::{ErrorCode, RecpartError, Result};
 use crate::handoff::build_handoff;
-use crate::plan::partition_device;
+use crate::passphrase;
+use crate::plan::{mapper_device, mapper_name, partition_device};
 use crate::policy::NOT_MOUNTED;
 use crate::preflight::{
     ensure_disk_not_in_use, ensure_disk_not_mounted, ensure_disk_writable, ensure_mount_root_safe,
@@ -8,8 +9,9 @@ use crate::preflight::{
 };
 use crate::inspect::{resize_support, ResizeTool, MIB};
 use crate::types::{
-    ApplyOptions, ApplyResult, ChangeKind, CommandRecord, Filesystem, MountMapping, PartitionChange,
-    PartitionPlan, PartitionTemplate, Role, APPLY_SCHEMA_VERSION, CONFIRM_TOKEN,
+    ApplyEncryption, ApplyOptions, ApplyResult, ChangeKind, CommandRecord, EncryptedDevice,
+    Filesystem, MountMapping, PartitionChange, PartitionPlan, PartitionTemplate, Role,
+    APPLY_SCHEMA_VERSION, CONFIRM_TOKEN,
 };
 use std::fs;
 use std::io::Write;
@@ -72,6 +74,8 @@ enum ExecutionAction {
     Mount { device: String, target: PathBuf, options: Option<String> },
     /// Activate a swap device or file (recfstab writes its fstab entry from /proc/swaps).
     Swapon { target: String },
+    /// Open a LUKS2 container apply just made, for formatting and mounting.
+    LuksOpen { partition: String, mapper: String },
 }
 
 fn run(phase: Phase, program: &str, args: &[&str]) -> ExecutionAction {
@@ -84,7 +88,11 @@ fn run(phase: Phase, program: &str, args: &[&str]) -> ExecutionAction {
     }
 }
 
-pub fn execute_plan(plan: &PartitionPlan, opts: &ApplyOptions) -> Result<ApplyResult> {
+pub fn execute_plan(
+    plan: &PartitionPlan,
+    opts: &ApplyOptions,
+    encrypt: &crate::cli::EncryptArgs,
+) -> Result<ApplyResult> {
     ensure_mount_root_safe(&opts.mount_root)?;
     let actions = build_apply_actions(plan, &opts.mount_root);
     let programs = required_programs(&actions);
@@ -103,10 +111,27 @@ pub fn execute_plan(plan: &PartitionPlan, opts: &ApplyOptions) -> Result<ApplyRe
         // A recorded inventory: there is no live disk to check.
     } else if opts.dry_run {
         warnings.extend(disk_checks.iter().filter_map(|check| check().err()).map(|e| e.to_string()));
+        if plan.encryption.is_some() {
+            warnings.extend(passphrase_file_warnings(encrypt));
+            // Fail fast on an unusable passphrase file, even in a dry run.
+            let _ = passphrase_for_dry_run(encrypt)?;
+        }
     } else {
         ensure_confirmation(opts.confirm_token.as_deref())?;
         for check in disk_checks {
             check()?;
+        }
+    }
+    // The secret, only on a real encrypted run. A dry run never asks on the
+    // terminal and keeps no secret.
+    let secrets = if opts.dry_run {
+        None
+    } else {
+        secrets_for_apply(plan, encrypt)?
+    };
+    if let Some(secrets) = &secrets {
+        for warning in &secrets.warnings {
+            eprintln!("recpart: {warning}");
         }
     }
 
@@ -137,18 +162,40 @@ pub fn execute_plan(plan: &PartitionPlan, opts: &ApplyOptions) -> Result<ApplyRe
         for action in &actions {
             let record = match run_action(action, plan, &opts.mount_root) {
                 Ok(record) => record,
-                Err(err) => return Err(rollback(err, &activated)),
+                Err(err) => {
+                    let err = rollback(err, &activated);
+                    passphrase::remove_secrets();
+                    return Err(err);
+                }
             };
             match action {
                 ExecutionAction::Mount { target, .. } => {
                     activated.push(Activated::Mount(target.to_string_lossy().to_string()))
                 }
                 ExecutionAction::Swapon { target } => activated.push(Activated::Swap(target.clone())),
+                ExecutionAction::LuksOpen { mapper, .. } => {
+                    activated.push(Activated::Mapper(mapper.clone()))
+                }
                 _ => {}
             }
             records.push(record);
         }
         records
+    };
+    // The mounts stay: the installed system is left mounted for recsetup.
+    // The passphrase and recovery copies always go; the disk key stays for
+    // `recab init --disk-key` (a reboot of the live system removes it).
+    passphrase::remove_secrets();
+
+    let handoff = handoff_with_encryption(plan, handoff)?;
+    let encryption = match (&secrets, &plan.encryption) {
+        (Some(secrets), Some(_)) if !opts.dry_run => Some(ApplyEncryption {
+            recovery_key: String::from_utf8_lossy(&secrets.recovery).into_owned(),
+            key_file: (plan.mode == crate::types::InstallMode::Ab)
+                .then(passphrase::disk_key_path),
+            devices: encrypted_devices(plan),
+        }),
+        _ => None,
     };
 
     Ok(ApplyResult {
@@ -165,17 +212,114 @@ pub fn execute_plan(plan: &PartitionPlan, opts: &ApplyOptions) -> Result<ApplyRe
         warnings,
         summary: plan.summary.clone(),
         disk_checks_skipped: opts.dry_run && opts.skip_disk_checks,
+        encryption,
     })
+}
+
+/// The secret material of a real encrypted apply: the passphrase (from its
+/// file, or asked twice), the recovery key, and on A/B the disk key, written
+/// to `/run/recpart` for cryptsetup's `--key-file`.
+struct Secrets {
+    warnings: Vec<String>,
+    recovery: Vec<u8>,
+}
+
+/// Read or ask for the passphrase, check it, and write the run's key files.
+fn secrets_for_apply(
+    plan: &PartitionPlan,
+    encrypt: &crate::cli::EncryptArgs,
+) -> Result<Option<Secrets>> {
+    if plan.encryption.is_none() {
+        return Ok(None);
+    }
+    let passphrase = match &encrypt.passphrase_file {
+        Some(path) => {
+            let passphrase = passphrase::read_from_file(path)?;
+            passphrase::validate(&passphrase, encrypt.short_passphrase)?;
+            passphrase
+        }
+        None => {
+            let passphrase = passphrase::prompt()?;
+            passphrase::validate(&passphrase, encrypt.short_passphrase)?;
+            passphrase
+        }
+    };
+    let warnings = encrypt
+        .passphrase_file
+        .as_deref()
+        .map(passphrase::file_warnings)
+        .unwrap_or_default();
+    let recovery = passphrase::new_recovery_key()?;
+    let disk_key = (plan.mode == crate::types::InstallMode::Ab)
+        .then(|| passphrase::random_bytes(passphrase::DISK_KEY_LEN))
+        .transpose()?;
+    passphrase::write_run_files(&passphrase, &recovery, disk_key.as_deref())?;
+    Ok(Some(Secrets { warnings, recovery }))
+}
+
+/// The passphrase file's warnings, for a dry run that names one.
+fn passphrase_file_warnings(encrypt: &crate::cli::EncryptArgs) -> Vec<String> {
+    encrypt
+        .passphrase_file
+        .as_deref()
+        .map(passphrase::file_warnings)
+        .unwrap_or_default()
+}
+
+/// Read and check the passphrase file of a dry run (no secrets are kept).
+fn passphrase_for_dry_run(encrypt: &crate::cli::EncryptArgs) -> Result<Option<Vec<u8>>> {
+    encrypt
+        .passphrase_file
+        .as_deref()
+        .map(|path| {
+            let passphrase = passphrase::read_from_file(path)?;
+            passphrase::validate(&passphrase, encrypt.short_passphrase)?;
+            Ok(passphrase)
+        })
+        .transpose()
+}
+
+/// The plan's encrypted partitions as handoff devices, in summary order.
+fn encrypted_devices(plan: &PartitionPlan) -> Vec<EncryptedDevice> {
+    plan.summary
+        .iter()
+        .filter(|c| c.encrypted)
+        .filter_map(|c| {
+            let role = c.role?;
+            let uuid = c.part_uuid.as_deref()?;
+            Some(EncryptedDevice {
+                role,
+                partition: c.device.clone(),
+                mapper: mapper_device(uuid),
+            })
+        })
+        .collect()
+}
+
+/// The handoff with the encrypted devices and the disk key file.
+fn handoff_with_encryption(
+    plan: &PartitionPlan,
+    mut handoff: crate::types::HandoffPayload,
+) -> Result<crate::types::HandoffPayload> {
+    if plan.encryption.is_some() {
+        handoff.devices = encrypted_devices(plan);
+        handoff.key_file = (plan.mode == crate::types::InstallMode::Ab)
+            .then(passphrase::disk_key_path);
+    }
+    Ok(handoff)
 }
 
 /// What a failed apply undoes, newest first.
 enum Activated {
     Mount(String),
     Swap(String),
+    /// An opened LUKS mapping, closed newest first (after its mounts).
+    Mapper(String),
 }
 
-/// Deactivate the swaps and unmount everything this run mounted (reverse
-/// order) after a failure and fold the outcome into the returned error.
+/// Deactivate the swaps, unmount everything this run mounted (reverse
+/// order) and close every mapping it opened, and fold the outcome into the
+/// returned error.
 fn rollback(mut err: RecpartError, activated: &[Activated]) -> RecpartError {
     if activated.is_empty() {
         return err;
@@ -184,18 +328,30 @@ fn rollback(mut err: RecpartError, activated: &[Activated]) -> RecpartError {
     let mut failed = Vec::new();
     let mut undone = Vec::new();
     for item in activated.iter().rev() {
-        let (program, target) = match item {
-            Activated::Mount(target) => ("umount", target),
-            Activated::Swap(target) => ("swapoff", target),
-        };
-        undone.push(target.clone());
-        match Command::new(program).arg(target).output() {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => failed.push(format!(
-                "{target} ({})",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
-            Err(e) => failed.push(format!("{target} ({e})")),
+        match item {
+            Activated::Mapper(mapper) => {
+                undone.push(mapper.clone());
+                // A mapping that was never opened (or is busy) fails here;
+                // the mounts are already gone, so there is nothing to save.
+                let _ = std::process::Command::new("cryptsetup")
+                    .args(["close", mapper])
+                    .output();
+            }
+            Activated::Mount(target) | Activated::Swap(target) => {
+                let program = match item {
+                    Activated::Mount(_) => "umount",
+                    _ => "swapoff",
+                };
+                undone.push(target.clone());
+                match Command::new(program).arg(target).output() {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => failed.push(format!(
+                        "{target} ({})",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )),
+                    Err(e) => failed.push(format!("{target} ({e})")),
+                }
+            }
         }
     }
 
@@ -229,8 +385,14 @@ fn ensure_confirmation(token: Option<&str>) -> Result<()> {
     ))
 }
 
-/// The filesystem-creation command for a created or formatted partition.
+/// The filesystem-creation command for a created or formatted partition: a
+/// plain mkfs on the partition, or the LUKS2 sequence on it for an encrypted
+/// one (format, recovery and disk keys, open, then mkfs inside the mapping).
+/// `None`: an encrypted partition's plain mkfs (built by `luks_actions`).
 fn format_command(change: &PartitionChange) -> Option<ExecutionAction> {
+    if change.encrypted {
+        return None;
+    }
     let after = change.after.as_ref()?;
     let fs = after.filesystem.as_deref().and_then(Filesystem::from_blkid)?;
     let label = after.fs_label.as_deref().filter(|l| !l.is_empty());
@@ -238,6 +400,85 @@ fn format_command(change: &PartitionChange) -> Option<ExecutionAction> {
     let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
     args.push(&change.device);
     Some(run(Phase::Format, program, &args))
+}
+
+/// The LUKS2 sequence for an encrypted created or formatted partition, after
+/// `VerifyPartitions`: format it, add the recovery key and (on A/B) the disk
+/// key, open it, and make the filesystem inside the open mapping.
+fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Vec<ExecutionAction> {
+    let Some(uuid) = change.part_uuid.as_deref() else {
+        return Vec::new();
+    };
+    let mapper = mapper_name(uuid);
+    let device = change.device.as_str();
+    let label = change.role.and_then(Role::luks_label).unwrap_or("LUKS");
+    let key_file = passphrase::passphrase_path();
+    let recovery = passphrase::recovery_path();
+    let mut actions = vec![
+        run(
+            Phase::Format,
+            "cryptsetup",
+            &[
+                "luksFormat",
+                "--type",
+                "luks2",
+                "--batch-mode",
+                "--cipher",
+                "aes-xts-plain64",
+                "--key-size",
+                "512",
+                "--pbkdf",
+                "argon2id",
+                "--label",
+                label,
+                "--key-file",
+                &key_file,
+                device,
+            ],
+        ),
+        run(
+            Phase::Format,
+            "cryptsetup",
+            &["luksAddKey", "--key-file", &key_file, device, &recovery],
+        ),
+    ];
+    if mode == crate::types::InstallMode::Ab {
+        let disk_key = passphrase::disk_key_path();
+        actions.push(run(
+            Phase::Format,
+            "cryptsetup",
+            &[
+                "luksAddKey",
+                "--key-file",
+                &key_file,
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+                device,
+                &disk_key,
+            ],
+        ));
+    }
+    actions.push(ExecutionAction::LuksOpen {
+        partition: device.to_string(),
+        mapper: mapper.clone(),
+    });
+    let fs_label = change
+        .after
+        .as_ref()
+        .and_then(|after| after.fs_label.as_deref())
+        .filter(|l| !l.is_empty());
+    let (program, mut args) = Filesystem::Ext4.mkfs(fs_label);
+    args.push(format!("/dev/mapper/{mapper}"));
+    actions.push(ExecutionAction::Run {
+        phase: Phase::Format,
+        program: program.to_string(),
+        args,
+        stdin: None,
+        ok: OK,
+    });
+    actions
 }
 
 /// The commands that resize a partition's filesystem: before the table
@@ -328,7 +569,14 @@ fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<Execution
         plan.summary
             .iter()
             .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted))
+            .filter(|c| !c.encrypted)
             .filter_map(format_command),
+    );
+    actions.extend(
+        plan.summary
+            .iter()
+            .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted) && c.encrypted)
+            .flat_map(|c| luks_actions(c, plan.mode)),
     );
 
     // The installed system's root is the mount root itself.
@@ -352,8 +600,18 @@ fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<Execution
         // initramfs images or loader/random-seed; recfstab writes the same option.
         let esp = part.filesystem == Filesystem::Vfat
             && matches!(part.mountpoint.as_str(), "/boot" | "/efi" | "/boot/efi");
+        // An encrypted partition is formatted and mounted by its mapping.
+        let device = plan
+            .summary
+            .iter()
+            .find(|c| {
+                c.device == partition_device(&plan.disk.path, part.index.into()) && c.encrypted
+            })
+            .and_then(|c| c.part_uuid.as_deref())
+            .map(mapper_device)
+            .unwrap_or_else(|| partition_device(&plan.disk.path, part.index.into()));
         actions.push(ExecutionAction::Mount {
-            device: partition_device(&plan.disk.path, part.index.into()),
+            device,
             target: in_sysroot(&part.mountpoint),
             options: esp.then(|| "umask=0077".to_string()),
         });
@@ -384,6 +642,7 @@ fn required_programs(actions: &[ExecutionAction]) -> Vec<String> {
             ExecutionAction::Run { program, .. } => Some(program.clone()),
             ExecutionAction::Mount { .. } => Some("mount".to_string()),
             ExecutionAction::Swapon { .. } => Some("swapon".to_string()),
+            ExecutionAction::LuksOpen { .. } => Some("cryptsetup".to_string()),
             ExecutionAction::VerifyPartitions => None,
         })
         .chain(["umount".to_string()])
@@ -403,7 +662,7 @@ fn formatted_devices(plan: &PartitionPlan) -> Vec<String> {
     plan.summary
         .iter()
         .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted))
-        .map(|c| c.device.clone())
+        .map(crate::plan::format_device)
         .collect()
 }
 
@@ -474,6 +733,34 @@ fn run_action(
                 return Err(fail(
                     Phase::Swap,
                     "swapon exits with status 0".to_string(),
+                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                ));
+            }
+        }
+        ExecutionAction::LuksOpen { partition, mapper } => {
+            let output = Command::new("cryptsetup")
+                .args([
+                    "open",
+                    "--allow-discards",
+                    "--persistent",
+                    "--key-file",
+                    &passphrase::passphrase_path(),
+                    partition,
+                    mapper,
+                ])
+                .output()
+                .map_err(|err| {
+                    fail(
+                        Phase::Format,
+                        "cryptsetup open starts".to_string(),
+                        err.to_string(),
+                    )
+                })?;
+            record.status = output.status.code();
+            if !output.status.success() {
+                return Err(fail(
+                    Phase::Format,
+                    "cryptsetup open exits with status 0".to_string(),
                     String::from_utf8_lossy(&output.stderr).trim().to_string(),
                 ));
             }
@@ -577,6 +864,7 @@ impl ExecutionAction {
             ExecutionAction::VerifyPartitions => Phase::Partition,
             ExecutionAction::Mount { .. } => Phase::Mount,
             ExecutionAction::Swapon { .. } => Phase::Swap,
+            ExecutionAction::LuksOpen { .. } => Phase::Format,
         }
     }
 
@@ -584,6 +872,18 @@ impl ExecutionAction {
         match self {
             ExecutionAction::Run { program, args, .. } => (program.clone(), args.clone()),
             ExecutionAction::VerifyPartitions => ("verify-partitions".to_string(), Vec::new()),
+            ExecutionAction::LuksOpen { partition, mapper } => (
+                "cryptsetup".to_string(),
+                vec![
+                    "open".to_string(),
+                    "--allow-discards".to_string(),
+                    "--persistent".to_string(),
+                    "--key-file".to_string(),
+                    passphrase::passphrase_path(),
+                    partition.clone(),
+                    mapper.clone(),
+                ],
+            ),
             ExecutionAction::Mount { device, target, options } => {
                 let mut args = Vec::new();
                 if let Some(options) = options {

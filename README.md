@@ -110,6 +110,24 @@ partitions and swap file so recfstab finds them; it reports a structured
 handoff (install target, mounts, swaps, the devices of root A and root B). `apply --dry-run`
 lists the steps and what apply would refuse.
 
+Disk encryption (LUKS2): `plan` and `apply` take `--encrypt`, with the
+passphrase from `--passphrase-file <file>` (its first line) or asked twice on
+the terminal. The passphrase never appears on a command line or in JSON. An
+encrypted install makes every Linux partition but the ESP one LUKS2
+container: A/B encrypts root A, root B and `/var`; mutable encrypts the one
+root. Each container opens at boot as `/dev/mapper/luks-<partuuid>` (the
+mapping the install mounts); the GPT partition GUIDs are pinned in the plan,
+so the mapping names are known before apply runs. The plan carries
+`encryption: { "format": "luks2", "roles": [...] }` and each summary row
+whether it `encrypted` is; `apply` reports the `recovery_key` (shown once, at
+the end, and stored nowhere), the `key_file` kept for `recab init
+--disk-key` (A/B only) and the `devices`. A passphrase shorter than 8
+characters needs `--short-passphrase` (an empty one is always refused). A
+manual layout with `--encrypt` refuses a `swap` partition (keep swap in a
+`swap_file` inside the encrypted filesystem) and a formatted `home` or
+`other` partition (the initramfs opens only the root, `/var` and the other
+root). Without `--encrypt` the install is plain, exactly as before.
+
 `apply` plans again from the disk as it is now. `--expect <file>` ties it to
 the plan the user confirmed: the file is what `plan --json` printed for the
 same arguments, and before anything runs (dry run too) apply compares the new

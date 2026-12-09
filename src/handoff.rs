@@ -1,5 +1,5 @@
 use crate::error::{ErrorCode, RecpartError, Result};
-use crate::plan::partition_device;
+use crate::plan::{format_device, partition_device};
 use crate::policy::ROOT_MOUNT;
 use crate::types::{
     HandoffPayload, InstallMode, ModeContext, MountMapping, PartitionPlan, Role,
@@ -7,11 +7,18 @@ use crate::types::{
 };
 
 pub fn build_handoff(plan: &PartitionPlan, mounted: Vec<MountMapping>, swaps: Vec<String>) -> Result<HandoffPayload> {
-    // The install target is where the partition planned for "/" is mounted.
+    // The install target is where the partition planned for "/" is mounted:
+    // an encrypted root is mounted by its mapping, not the partition.
     let root = plan.partitions.iter().find(|p| p.mountpoint == ROOT_MOUNT);
     let install_target = root
         .and_then(|p| {
-            let device = partition_device(&plan.disk.path, p.index.into());
+            let change = plan.summary.iter().find(|c| {
+                c.device == partition_device(&plan.disk.path, p.index.into())
+                    && matches!(c.change, crate::types::ChangeKind::Created | crate::types::ChangeKind::Formatted)
+            });
+            let device = change.map(format_device).unwrap_or_else(|| {
+                partition_device(&plan.disk.path, p.index.into())
+            });
             mounted.iter().find(|m| m.device == device)
         })
         .map(|m| m.path.clone())
@@ -59,5 +66,7 @@ pub fn build_handoff(plan: &PartitionPlan, mounted: Vec<MountMapping>, swaps: Ve
         mount_map: mounted,
         mode_context,
         swaps,
+        devices: Vec::new(),
+        key_file: None,
     })
 }

@@ -11,10 +11,13 @@ use crate::policy::{
     MIN_NEW_EFI_MB, MIN_SWAP_MB, NOT_MOUNTED,
 };
 use crate::types::{
-    ChangeKind, Filesystem, FreeGap, InspectResult, InstallMode, LayoutAction, LayoutRequest,
-    ManualLayout, PartitionChange, PartitionInfo, PartitionPlan, PartitionState, PartitionTemplate,
-    ResolvedLayout, Role, SwapFileLocation, SwapFilePlan, TableType, PLAN_SCHEMA_VERSION,
+    ChangeKind, EncryptionPlan, Filesystem, FreeGap, InspectResult, InstallMode, LayoutAction,
+    LayoutRequest, ManualLayout, PartitionChange, PartitionInfo, PartitionPlan, PartitionState,
+    PartitionTemplate, ResolvedLayout, Role, SwapFileLocation, SwapFilePlan, TableType,
+    ENCRYPTION_FORMAT, PLAN_SCHEMA_VERSION, encrypted_roles,
 };
+use crate::cli::EncryptArgs;
+use crate::passphrase::new_guid;
 use std::collections::{BTreeMap, HashMap};
 
 /// Partitions the install formats or uses start on this boundary at least.
@@ -152,6 +155,7 @@ pub fn build_manual_plan(
     inventory: &InspectResult,
     mode: InstallMode,
     layout: ManualLayout,
+    encrypt: &EncryptArgs,
 ) -> Result<PartitionPlan> {
     let disk = &inventory.disk.target;
     if let Some(expected) = &layout.table_id {
@@ -529,6 +533,7 @@ pub fn build_manual_plan(
 
     check_roles(&planned, mode, disk.physical_sector_bytes)?;
     let swap_file = plan_swap_file(&layout, &planned, mode)?;
+    let encryption = check_encryption(&mut planned, mode, encrypt)?;
 
     let mut partitions: Vec<PartitionTemplate> = Vec::new();
     for p in planned.iter().filter(|p| p.role.is_some()) {
@@ -575,22 +580,41 @@ pub fn build_manual_plan(
             after: None,
             role: None,
             mountpoint: None,
+            encrypted: false,
+            part_uuid: None,
         })
-        .chain(planned.iter().map(|p| PartitionChange {
-            number: p.number,
-            device: partition_device(&disk.path, p.number),
-            change: p.change,
-            before: p.origin.map(state_of),
-            after: Some(PartitionState {
-                start_bytes: p.start,
-                size_bytes: p.size,
-                filesystem: p.filesystem(),
-                fs_label: p.fs_label(),
-            }),
-            role: p.role,
-            mountpoint: p
-                .role
-                .and_then(|r| role_mountpoint(r, p.mountpoint.as_deref())),
+        .chain(planned.iter().map(|p| {
+            let role = p.role;
+            let encrypted = encryption
+                .as_ref()
+                .is_some_and(|plan| role.is_some_and(|r| plan.roles.contains(&r)));
+            // check_encryption pins a GUID on every encrypted created
+            // partition; a formatted one keeps its own.
+            let part_uuid = encrypted.then(|| {
+                p.uuid.clone().or_else(|| {
+                    p.origin
+                        .and_then(|o| o.part_uuid.clone())
+                        .map(|uuid| uuid.to_ascii_lowercase())
+                })
+            }).flatten();
+            PartitionChange {
+                number: p.number,
+                device: partition_device(&disk.path, p.number),
+                change: p.change,
+                before: p.origin.map(state_of),
+                after: Some(PartitionState {
+                    start_bytes: p.start,
+                    size_bytes: p.size,
+                    filesystem: p.filesystem(),
+                    fs_label: p.fs_label(),
+                }),
+                role,
+                mountpoint: p
+                    .role
+                    .and_then(|r| role_mountpoint(r, p.mountpoint.as_deref())),
+                encrypted,
+                part_uuid,
+            }
         }))
         .collect();
     summary.sort_by_key(|c| (c.number, c.change != ChangeKind::Erased));
@@ -614,7 +638,63 @@ pub fn build_manual_plan(
         } else {
             Vec::new()
         },
+        encryption,
     })
+}
+
+/// An explicit layout with `--encrypt`: every encrypted role is formatted
+/// (the template always formats; check_roles already refuses kept roots),
+/// there is no swap partition, and no formatted home or other partition.
+/// Assigns a GUID to every encrypted created partition, pinning its PARTUUID.
+/// `None` for a plain install.
+fn check_encryption(
+    planned: &mut [Planned],
+    mode: InstallMode,
+    encrypt: &EncryptArgs,
+) -> Result<Option<EncryptionPlan>> {
+    if !encrypt.encrypt {
+        return Ok(None);
+    }
+    if planned.iter().any(|p| p.role == Some(Role::Swap)) {
+        return Err(refuse(
+            ErrorCode::InvalidLayout,
+            "an encrypted install has no swap partition",
+            "the layout names a swap partition",
+            "An encrypted install keeps swap in a swap file inside the encrypted filesystem. Use `swap_file` instead of a swap partition, or leave out `--encrypt`.",
+        ));
+    }
+    if planned.iter().any(|p| {
+        matches!(p.role, Some(Role::Home | Role::Other))
+            && matches!(p.change, ChangeKind::Created | ChangeKind::Formatted)
+    }) {
+        return Err(refuse(
+            ErrorCode::InvalidLayout,
+            "an encrypted install formats only the root, the other root and /var",
+            "the layout formats a home or other partition",
+            "The installed initramfs opens only the root, /var and the other root. Keep this partition as it is (`keep`) and set it up after installation, or leave out `--encrypt`.",
+        ));
+    }
+    let plan = EncryptionPlan {
+        format: ENCRYPTION_FORMAT.to_string(),
+        roles: encrypted_roles(mode).to_vec(),
+    };
+    for role in encrypted_roles(mode) {
+        let Some(p) = planned.iter_mut().find(|p| p.role == Some(*role)) else {
+            continue;
+        };
+        if !matches!(p.change, ChangeKind::Created | ChangeKind::Formatted) {
+            return Err(refuse(
+                ErrorCode::InvalidLayout,
+                format!("an encrypted install formats its {} partition", role.as_str()),
+                format!("{} keeps its data", p.what()),
+                "Give it a `format` action (its data is lost), or create a new partition for the role.",
+            ));
+        }
+        if p.change == ChangeKind::Created && p.uuid.is_none() {
+            p.uuid = Some(new_guid()?);
+        }
+    }
+    Ok(Some(plan))
 }
 
 pub fn state_of(part: &PartitionInfo) -> PartitionState {
