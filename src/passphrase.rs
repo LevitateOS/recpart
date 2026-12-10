@@ -110,8 +110,8 @@ pub fn file_warnings(path: &Path) -> Vec<String> {
 
 /// Whether `path` is on a tmpfs or ramfs filesystem.
 fn on_memory_fs(path: &Path) -> bool {
-    const TMPFS_MAGIC: i64 = 0x0102_1994;
-    const RAMFS_MAGIC: i64 = 0x8584_43d1;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const RAMFS_MAGIC: u64 = 0x8584_43d1;
     use std::ffi::CString;
     let cpath = match CString::new(path.as_os_str().as_encoded_bytes()) {
         Ok(cpath) => cpath,
@@ -122,7 +122,7 @@ fn on_memory_fs(path: &Path) -> bool {
     if unsafe { libc::statfs64(cpath.as_ptr(), &mut buf) } != 0 {
         return false;
     }
-    buf.f_type == TMPFS_MAGIC || buf.f_type == RAMFS_MAGIC
+    buf.f_type as u64 == TMPFS_MAGIC || buf.f_type as u64 == RAMFS_MAGIC
 }
 
 /// Ask for the passphrase twice on the terminal, without echo. Refuses when
