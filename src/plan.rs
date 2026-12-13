@@ -139,19 +139,19 @@ pub fn sfdisk_script_for(partitions: &[PartitionTemplate], summary: &[PartitionC
     lines.push("label: gpt".to_string());
 
     for part in partitions {
-        let mut line = match part.size_mb {
-            Some(size_mb) => format!(",{size_mb}M,{}", part.gpt_type),
-            None => format!(",,{}", part.gpt_type),
-        };
         let uuid = summary.iter().find_map(|c| {
             (c.change == ChangeKind::Created && c.number == u32::from(part.index) && c.encrypted)
                 .then_some(c.part_uuid.as_deref())
                 .flatten()
         });
-        if let Some(uuid) = uuid {
-            line.push_str(",uuid=");
-            line.push_str(uuid);
-        }
+        // sfdisk takes a GUID only among named fields: after `,size,type` the
+        // next unnamed field is the bootable flag, and it refuses the line.
+        let line = match (part.size_mb, uuid) {
+            (Some(size_mb), None) => format!(",{size_mb}M,{}", part.gpt_type),
+            (None, None) => format!(",,{}", part.gpt_type),
+            (Some(size_mb), Some(uuid)) => format!("size={size_mb}M,type={},uuid={uuid}", part.gpt_type),
+            (None, Some(uuid)) => format!("type={},uuid={uuid}", part.gpt_type),
+        };
         lines.push(line);
     }
 

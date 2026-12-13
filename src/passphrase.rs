@@ -34,18 +34,49 @@ pub const RECOVERY_LEN: usize = 64;
 /// The disk key's length in bytes.
 pub const DISK_KEY_LEN: usize = 64;
 
+/// The longest passphrase cryptsetup reads at a prompt, in bytes.
+pub const MAX_PASSPHRASE_LEN: usize = 512;
+
+/// Why `passphrase` could never be typed at the boot prompt, if so: it holds
+/// a control character (the carriage return of a file written on Windows, a
+/// tab), or it is longer than cryptsetup reads there.
+pub fn untypeable(passphrase: &[u8]) -> Option<String> {
+    if let Some(at) = passphrase.iter().position(u8::is_ascii_control) {
+        let name = match passphrase[at] {
+            b'\r' => "a carriage return (a file with Windows line ends)".to_string(),
+            b'\t' => "a tab".to_string(),
+            byte => format!("the control character 0x{byte:02x}"),
+        };
+        return Some(format!("byte {} of the passphrase is {name}", at + 1));
+    }
+    (passphrase.len() > MAX_PASSPHRASE_LEN).then(|| {
+        format!(
+            "the passphrase is {} bytes; the boot prompt reads at most {MAX_PASSPHRASE_LEN}",
+            passphrase.len()
+        )
+    })
+}
+
 fn refuse(what: String, observed: String, fix: &str) -> RecpartError {
     RecpartError::new(ErrorCode::InvalidPassphrase, "passphrase", what, observed, fix)
 }
 
-/// The length rule: empty is always refused (cryptsetup cannot unlock with
-/// it at the boot prompt), short needs `--short-passphrase`.
+/// What apply accepts: empty is always refused (cryptsetup cannot unlock with
+/// it at the boot prompt), and so is one nobody can type there
+/// ([`untypeable`]); short needs `--short-passphrase`.
 pub fn validate(passphrase: &[u8], short_ok: bool) -> Result<()> {
     if passphrase.is_empty() {
         return Err(refuse(
             "the passphrase is not empty".to_string(),
             "the passphrase is empty".to_string(),
             "Type a passphrase, or leave out --encrypt for a plain install.",
+        ));
+    }
+    if let Some(why) = untypeable(passphrase) {
+        return Err(refuse(
+            "the passphrase can be typed at the boot prompt".to_string(),
+            why,
+            "Use a passphrase of letters, digits, spaces and signs; in a --passphrase-file write it on one line that ends with a plain newline.",
         ));
     }
     if passphrase.len() < MIN_PASSPHRASE_LEN && !short_ok {
