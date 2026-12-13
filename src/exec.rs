@@ -429,9 +429,10 @@ fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Ve
                 "512",
                 "--pbkdf",
                 "argon2id",
-                // At most 1 GiB, 4 threads and about 2 s for each try at the
-                // prompt. cryptsetup measures this machine and goes lower
-                // when it is slower, has fewer CPUs, or 1 GiB is more than
+                // These are cryptsetup's LUKS2 defaults, written out: they cap
+                // memory at 1 GiB and threads at 4 and aim at 2 s per try. The
+                // unlock time is still benchmarked on this machine, which goes
+                // lower when it is slower, has fewer CPUs, or 1 GiB is more than
                 // half its memory, so it can always open its own disk.
                 "--pbkdf-memory",
                 "1048576",
