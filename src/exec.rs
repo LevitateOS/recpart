@@ -429,6 +429,16 @@ fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Ve
                 "512",
                 "--pbkdf",
                 "argon2id",
+                // The chosen unlock budget (cryptsetup's own design
+                // targets), fixed here so every install pays the same
+                // ~2 s / 1 GiB at every passphrase prompt instead of the
+                // install machine's benchmark replayed on slower hardware.
+                "--pbkdf-memory",
+                "1048576",
+                "--pbkdf-parallel",
+                "4",
+                "--pbkdf-time",
+                "2000",
                 "--label",
                 label,
                 "--key-file",
@@ -439,7 +449,19 @@ fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Ve
         run(
             Phase::Format,
             "cryptsetup",
-            &["luksAddKey", "--key-file", &key_file, device, &recovery],
+            &[
+                "luksAddKey",
+                "--key-file",
+                &key_file,
+                "--pbkdf-memory",
+                "1048576",
+                "--pbkdf-parallel",
+                "4",
+                "--pbkdf-time",
+                "2000",
+                device,
+                &recovery,
+            ],
         ),
     ];
     if mode == crate::types::InstallMode::Ab {
