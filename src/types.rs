@@ -218,13 +218,15 @@ pub struct LayoutRequest {
     /// Mutable root partition size in MiB (mutable mode only)
     #[arg(long)]
     pub root_size_mb: Option<u32>,
-    /// A/B root A partition size in MiB (ab mode only)
+    /// A/B root A partition size in MiB (ab mode only). Omit for the default: 12 GiB,
+    /// less on a disk too small for it, never under 8 GiB. Root B takes the same size.
     #[arg(long)]
     pub root_a_size_mb: Option<u32>,
-    /// A/B root B partition size in MiB (ab mode only)
+    /// A/B root B partition size in MiB (ab mode only); root B is a copy of root A, so
+    /// it is always root A's size
     #[arg(long)]
     pub root_b_size_mb: Option<u32>,
-    /// A/B state partition size in MiB (ab mode only). Omit to use remaining space.
+    /// A/B state partition size in MiB (ab mode only), at least 8 GiB. Omit to use remaining space.
     #[arg(long)]
     pub state_size_mb: Option<u32>,
 }

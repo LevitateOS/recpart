@@ -52,7 +52,14 @@ the disk, with `offset_bytes` 0. The table's own signatures (`gpt`, `PMBR`,
 `plan` builds the layout one of two ways:
 
 - **A template** (`--mode ab|mutable`, sizes from `--efi-size-mb` and the
-  like): the whole disk is erased and gets the mode's partitions.
+  like): the whole disk is erased and gets the mode's partitions. In `ab`
+  mode EFI is 1 GiB, each root 12 GiB and `/var` (state) the rest, at least
+  8 GiB: on a smaller disk the roots shrink (in steps of 256 MiB, never under
+  8 GiB each), so the smallest disk is 25 GiB (25,602 MiB; "32 GB" on a box).
+  `--root-a-size-mb` sets both roots (root B is a copy of root A, so it is the
+  same size); a size that leaves `/var` under 8 GiB is refused with the most
+  each root can be. The numbers and what each is measured from are in
+  `src/policy.rs`.
 - **An explicit layout** (`--layout <file>`, `-` for stdin): actions on the
   disk `inspect` reported. Partitions no action names stay untouched.
 

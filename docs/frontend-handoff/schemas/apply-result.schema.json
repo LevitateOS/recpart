@@ -250,7 +250,7 @@
           ]
         },
         "root_a_size_mb": {
-          "description": "A/B root A partition size in MiB (ab mode only)",
+          "description": "A/B root A partition size in MiB (ab mode only). Omit for the default: 12 GiB,\nless on a disk too small for it, never under 8 GiB. Root B takes the same size.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -259,7 +259,7 @@
           ]
         },
         "root_b_size_mb": {
-          "description": "A/B root B partition size in MiB (ab mode only)",
+          "description": "A/B root B partition size in MiB (ab mode only); root B is a copy of root A, so\nit is always root A's size",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -277,7 +277,7 @@
           ]
         },
         "state_size_mb": {
-          "description": "A/B state partition size in MiB (ab mode only). Omit to use remaining space.",
+          "description": "A/B state partition size in MiB (ab mode only), at least 8 GiB. Omit to use remaining space.",
           "format": "uint32",
           "minimum": 0,
           "type": [

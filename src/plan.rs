@@ -1,6 +1,9 @@
 use crate::error::{ErrorCode, RecpartError, Result};
 use crate::passphrase::new_guid;
-use crate::policy::{build_templates, remaining_min_mb, resolve_layout_request};
+use crate::policy::{
+    ab_max_root_mb, build_templates, remaining_min_mb, resolve_layout_request, DEFAULT_AB_MIN_STATE_MB,
+    MIN_AB_ROOT_MB, TABLE_ROOM_MB,
+};
 use crate::manual::state_of;
 use crate::types::{
     ChangeKind, EncryptionPlan, InspectResult, InstallMode, LayoutRequest, PartitionChange,
@@ -20,22 +23,16 @@ pub fn build_plan(
     encrypt: &EncryptArgs,
 ) -> Result<PartitionPlan> {
     let disk = inventory.disk.target.clone();
-    let resolved_layout = resolve_layout_request(mode, &layout_request)?;
     let disk_mb = disk.size_bytes / MB;
+    let resolved_layout = resolve_layout_request(mode, &layout_request, disk_mb)?;
     let partitions = build_templates(&resolved_layout);
     let min_required: u64 = partitions
         .iter()
         .map(|p| u64::from(p.size_mb.unwrap_or_else(|| remaining_min_mb(mode))))
         .sum();
 
-    if disk_mb < min_required {
-        return Err(RecpartError::new(
-            ErrorCode::PlanGeneration,
-            "plan",
-            format!("disk must have at least {min_required}MB for mode {mode}"),
-            format!("disk has {disk_mb}MB"),
-            "Choose a larger disk or adjust partition policy defaults.",
-        ));
+    if disk_mb < min_required + TABLE_ROOM_MB {
+        return Err(too_small(mode, &resolved_layout, disk_mb, min_required));
     }
 
     let encryption = encrypted_plan(mode, encrypt);
@@ -59,6 +56,47 @@ pub fn build_plan(
         erased_signatures: inventory.signatures.clone(),
         encryption,
     })
+}
+
+/// The refusal of a disk that cannot hold the layout, saying what does fit.
+fn too_small(
+    mode: InstallMode,
+    layout: &crate::types::ResolvedLayout,
+    disk_mb: u64,
+    min_required: u64,
+) -> RecpartError {
+    let need = min_required + TABLE_ROOM_MB;
+    let found = format!("disk has {disk_mb}MB");
+    let (Some(root), InstallMode::Ab) = (layout.root_a_size_mb, mode) else {
+        return RecpartError::new(
+            ErrorCode::PlanGeneration,
+            "plan",
+            format!("disk must have at least {need}MB for mode {mode}"),
+            found,
+            "Choose a larger disk or adjust partition policy defaults.",
+        );
+    };
+    let state = layout.state_size_mb.unwrap_or(DEFAULT_AB_MIN_STATE_MB);
+    let fits = ab_max_root_mb(disk_mb, layout.efi_size_mb, state);
+    let advice = if fits >= u64::from(MIN_AB_ROOT_MB) {
+        format!(
+            "Give each root at most {fits}MB (--root-a-size-mb {fits}): this disk leaves that after the {}MB ESP and {state}MB for state.",
+            layout.efi_size_mb
+        )
+    } else {
+        let least = crate::policy::min_disk_mb(mode);
+        format!("Choose a disk of at least {least}MB: two roots of at least {MIN_AB_ROOT_MB}MB, {DEFAULT_AB_MIN_STATE_MB}MB for state and the ESP.")
+    };
+    RecpartError::new(
+        ErrorCode::PlanGeneration,
+        "plan",
+        format!(
+            "disk must have at least {need}MB for the layout (ESP {}MB, two roots of {root}MB, state at least {state}MB)",
+            layout.efi_size_mb
+        ),
+        found,
+        advice,
+    )
 }
 
 /// The plan's encryption, or `None` for a plain install.
