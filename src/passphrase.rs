@@ -286,8 +286,18 @@ pub fn show_recovery_key(key: &[u8]) -> String {
 }
 
 /// Make `/run/recpart` (0700) and write the run's own key files (0600):
-/// the passphrase, the recovery key and, on A/B, the disk key.
+/// the passphrase, the recovery key and, on A/B, the disk key. When one fails,
+/// the files already written are deleted again.
 pub fn write_run_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8]>) -> Result<()> {
+    let written = write_files(passphrase, recovery, disk_key);
+    if written.is_err() {
+        remove_secrets();
+        let _ = fs::remove_file(Path::new(RUN_DIR).join(DISK_KEY_NAME));
+    }
+    written
+}
+
+fn write_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8]>) -> Result<()> {
     fs::create_dir_all(RUN_DIR).map_err(|err| {
         RecpartError::new(
             ErrorCode::Internal,

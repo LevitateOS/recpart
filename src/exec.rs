@@ -152,7 +152,7 @@ pub fn execute_plan(
             _ => None,
         })
         .collect();
-    let handoff = build_handoff(plan, mounted, swaps)?;
+    let handoff = build_handoff(plan, mounted, swaps).inspect_err(|_| passphrase::remove_secrets())?;
 
     let steps = if opts.dry_run {
         actions.iter().map(|action| action.record(true)).collect()
