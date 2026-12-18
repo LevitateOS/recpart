@@ -722,12 +722,13 @@ fn record_activated(action: &ExecutionAction, activated: &mut Vec<Activated>) {
     }
 }
 
-/// Whether `action` runs a 1 GiB Argon2id KDF (`luksFormat` or recovery `luksAddKey`).
+/// Whether `action` runs a 1 GiB Argon2id KDF (`luksFormat`, `luksAddKey`, or passphrase `LuksOpen`).
 fn is_heavy_argon2_action(action: &ExecutionAction) -> bool {
     match action {
-        ExecutionAction::Run { program, args, .. } if program == "cryptsetup" => {
-            args.iter().any(|a| a == "1048576")
-        }
+        ExecutionAction::Run { program, args, .. } if program == "cryptsetup" => args
+            .iter()
+            .any(|a| a == "luksFormat" || a == "luksAddKey" || a == "1048576"),
+        ExecutionAction::LuksOpen { key_slot: None, .. } => true,
         _ => false,
     }
 }
