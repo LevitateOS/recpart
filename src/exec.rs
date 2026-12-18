@@ -17,6 +17,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -99,7 +101,8 @@ pub fn execute_plan(
     encrypt: &crate::cli::EncryptArgs,
 ) -> Result<ApplyResult> {
     ensure_mount_root_safe(&opts.mount_root)?;
-    let actions = build_apply_actions(plan, &opts.mount_root);
+    let grouped = build_apply_actions_grouped(plan, &opts.mount_root);
+    let actions = grouped.all();
     let programs = required_programs(&actions);
 
     // The disk checks only read; dry-run reports what apply would refuse
@@ -167,7 +170,9 @@ pub fn execute_plan(
     } else {
         let mut records = Vec::with_capacity(actions.len());
         let mut activated: Vec<Activated> = Vec::new();
-        for action in &actions {
+
+        // 1. Pre-format steps (wipefs, shrink, sfdisk, udevadm settle, VerifyPartitions, grow).
+        for action in &grouped.pre {
             let record = match run_action(action, plan, &opts.mount_root) {
                 Ok(record) => record,
                 Err(err) => {
@@ -177,16 +182,111 @@ pub fn execute_plan(
                     return Err(err);
                 }
             };
-            match action {
-                ExecutionAction::Mount { target, .. } => {
-                    activated.push(Activated::Mount(target.to_string_lossy().to_string()))
+            record_activated(action, &mut activated);
+            records.push(record);
+        }
+
+        // 2. Per-partition format & LUKS steps: each group targets a disjoint
+        //    partition and mapper name, so all groups run concurrently while
+        //    1 GiB Argon2id KDF calls are gated by available RAM.
+        if grouped.format_groups.len() <= 1 {
+            for group in &grouped.format_groups {
+                for action in group {
+                    let record = match run_action(action, plan, &opts.mount_root) {
+                        Ok(record) => record,
+                        Err(err) => {
+                            let err = rollback(err, &activated);
+                            passphrase::remove_secrets();
+                            passphrase::remove_disk_key();
+                            return Err(err);
+                        }
+                    };
+                    record_activated(action, &mut activated);
+                    records.push(record);
                 }
-                ExecutionAction::Swapon { target } => activated.push(Activated::Swap(target.clone())),
-                ExecutionAction::LuksOpen { mapper, .. } => {
-                    activated.push(Activated::Mapper(mapper.clone()))
-                }
-                _ => {}
             }
+        } else {
+            let argon2_sem = Semaphore::new(max_heavy_argon2_permits());
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<RecpartError>> = Mutex::new(None);
+            let shared_activated: Mutex<Vec<Activated>> = Mutex::new(Vec::new());
+            let group_records: Vec<Mutex<Vec<CommandRecord>>> = grouped
+                .format_groups
+                .iter()
+                .map(|g| Mutex::new(Vec::with_capacity(g.len())))
+                .collect();
+
+            thread::scope(|s| {
+                for (group, slot) in grouped.format_groups.iter().zip(group_records.iter()) {
+                    let argon2_sem = &argon2_sem;
+                    let failed = &failed;
+                    let first_err = &first_err;
+                    let shared_activated = &shared_activated;
+                    let mount_root = &opts.mount_root;
+                    s.spawn(move || {
+                        let mut local_records = Vec::with_capacity(group.len());
+                        for action in group {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let _permit = if is_heavy_argon2_action(action) {
+                                Some(argon2_sem.acquire())
+                            } else {
+                                None
+                            };
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            match run_action(action, plan, mount_root) {
+                                Ok(record) => {
+                                    if let ExecutionAction::LuksOpen { mapper, .. } = action {
+                                        shared_activated
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .push(Activated::Mapper(mapper.clone()));
+                                    }
+                                    local_records.push(record);
+                                }
+                                Err(err) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut guard =
+                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guard.is_none() {
+                                        *guard = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = local_records;
+                    });
+                }
+            });
+
+            activated.extend(shared_activated.into_inner().unwrap_or_else(|e| e.into_inner()));
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                let err = rollback(err, &activated);
+                passphrase::remove_secrets();
+                passphrase::remove_disk_key();
+                return Err(err);
+            }
+            for slot in group_records {
+                records.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+
+        // 3. Post-format steps (parent-first mounts, swap activation).
+        for action in &grouped.post {
+            let record = match run_action(action, plan, &opts.mount_root) {
+                Ok(record) => record,
+                Err(err) => {
+                    let err = rollback(err, &activated);
+                    passphrase::remove_secrets();
+                    passphrase::remove_disk_key();
+                    return Err(err);
+                }
+            };
+            record_activated(action, &mut activated);
             records.push(record);
         }
         records
@@ -587,12 +687,106 @@ fn resize_actions(change: &PartitionChange) -> Vec<ExecutionAction> {
     }
 }
 
+struct StructuredActions {
+    pre: Vec<ExecutionAction>,
+    format_groups: Vec<Vec<ExecutionAction>>,
+    post: Vec<ExecutionAction>,
+}
+
+impl StructuredActions {
+    fn all(&self) -> Vec<ExecutionAction> {
+        let mut out = Vec::with_capacity(
+            self.pre.len()
+                + self.format_groups.iter().map(Vec::len).sum::<usize>()
+                + self.post.len(),
+        );
+        out.extend(self.pre.iter().cloned());
+        for group in &self.format_groups {
+            out.extend(group.iter().cloned());
+        }
+        out.extend(self.post.iter().cloned());
+        out
+    }
+}
+
+fn record_activated(action: &ExecutionAction, activated: &mut Vec<Activated>) {
+    match action {
+        ExecutionAction::Mount { target, .. } => {
+            activated.push(Activated::Mount(target.to_string_lossy().to_string()))
+        }
+        ExecutionAction::Swapon { target } => activated.push(Activated::Swap(target.clone())),
+        ExecutionAction::LuksOpen { mapper, .. } => {
+            activated.push(Activated::Mapper(mapper.clone()))
+        }
+        _ => {}
+    }
+}
+
+/// Whether `action` runs a 1 GiB Argon2id KDF (`luksFormat` or recovery `luksAddKey`).
+fn is_heavy_argon2_action(action: &ExecutionAction) -> bool {
+    match action {
+        ExecutionAction::Run { program, args, .. } if program == "cryptsetup" => {
+            args.iter().any(|a| a == "1048576")
+        }
+        _ => false,
+    }
+}
+
+/// Allow at most one 1 GiB Argon2id KDF per ~2 GiB of available RAM (minimum 1)
+/// so parallel LUKS formatting never triggers OOM on small VMs.
+fn max_heavy_argon2_permits() -> usize {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let avail_kib = meminfo
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("MemAvailable:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+    let avail_mib = avail_kib / 1024;
+    ((avail_mib / 2048) as usize).max(1)
+}
+
+struct Semaphore {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+struct SemaphorePermit<'a>(&'a Semaphore);
+
+impl Semaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            available: Mutex::new(permits.max(1)),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> SemaphorePermit<'_> {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.ready.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        SemaphorePermit(self)
+    }
+}
+
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.available.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.0.ready.notify_one();
+    }
+}
+
 /// Every step of apply, derived from the plan: shrink filesystems, write the
 /// table (after erasing the disk, for a template or a new table), grow
-/// filesystems, format each created or formatted partition, mount each
+/// filesystems, format each created or formatted partition (grouped per
+/// disjoint partition so formatting/LUKS runs in parallel), mount each
 /// partition that has a mount point at `<mount_root><mountpoint>`,
 /// parents first, then activate swap.
-fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<ExecutionAction> {
+fn build_apply_actions_grouped(plan: &PartitionPlan, mount_root: &Path) -> StructuredActions {
     let disk = plan.disk.path.to_string_lossy().to_string();
     let resized = |grow: bool| {
         plan.summary
@@ -604,12 +798,12 @@ fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<Execution
             })
             .flat_map(resize_actions)
     };
-    let mut actions = Vec::new();
+    let mut pre = Vec::new();
     if plan.wipes_disk {
         // No --force: wipefs then refuses devices that are busy.
-        actions.push(run(Phase::Partition, "wipefs", &["-a", &disk]));
+        pre.push(run(Phase::Partition, "wipefs", &["-a", &disk]));
     }
-    actions.extend(resized(false));
+    pre.extend(resized(false));
     let mut sfdisk = if plan.wipes_disk {
         run(Phase::Partition, "sfdisk", &[&disk])
     } else {
@@ -619,26 +813,34 @@ fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<Execution
     if let ExecutionAction::Run { stdin, .. } = &mut sfdisk {
         *stdin = Some(plan.sfdisk_script.clone());
     }
-    actions.push(sfdisk);
+    pre.push(sfdisk);
     // Let udev finish with the new partitions; VerifyPartitions then waits for the nodes.
-    actions.push(run(Phase::Partition, "udevadm", &["settle", "--timeout=10"]));
-    actions.push(ExecutionAction::VerifyPartitions);
-    actions.extend(resized(true));
+    pre.push(run(Phase::Partition, "udevadm", &["settle", "--timeout=10"]));
+    pre.push(ExecutionAction::VerifyPartitions);
+    pre.extend(resized(true));
 
-    actions.extend(
-        plan.summary
-            .iter()
-            .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted))
-            .filter(|c| !c.encrypted)
-            .filter_map(format_command),
-    );
-    actions.extend(
-        plan.summary
-            .iter()
-            .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted) && c.encrypted)
-            .flat_map(|c| luks_actions(c, plan.mode)),
-    );
+    let mut format_groups: Vec<Vec<ExecutionAction>> = Vec::new();
+    for action in plan
+        .summary
+        .iter()
+        .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted))
+        .filter(|c| !c.encrypted)
+        .filter_map(format_command)
+    {
+        format_groups.push(vec![action]);
+    }
+    for change in plan
+        .summary
+        .iter()
+        .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted) && c.encrypted)
+    {
+        let group = luks_actions(change, plan.mode);
+        if !group.is_empty() {
+            format_groups.push(group);
+        }
+    }
 
+    let mut post = Vec::new();
     // The installed system's root is the mount root itself.
     let sysroot = mount_root.to_path_buf();
     let mut mounted: Vec<&PartitionTemplate> = plan
@@ -670,7 +872,7 @@ fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<Execution
             .and_then(|c| c.part_uuid.as_deref())
             .map(mapper_device)
             .unwrap_or_else(|| partition_device(&plan.disk.path, part.index.into()));
-        actions.push(ExecutionAction::Mount {
+        post.push(ExecutionAction::Mount {
             device,
             target: in_sysroot(&part.mountpoint),
             options: esp.then(|| "umask=0077".to_string()),
@@ -678,20 +880,24 @@ fn build_apply_actions(plan: &PartitionPlan, mount_root: &Path) -> Vec<Execution
     }
 
     for part in plan.partitions.iter().filter(|p| p.name == Role::Swap.as_str()) {
-        actions.push(ExecutionAction::Swapon {
+        post.push(ExecutionAction::Swapon {
             target: partition_device(&plan.disk.path, part.index.into()),
         });
     }
     if let Some(file) = &plan.swap_file {
         let path = in_sysroot(&file.path).to_string_lossy().to_string();
         let size = format!("{}MiB", file.size_mb);
-        actions.push(run(Phase::Swap, "fallocate", &["-l", &size, &path]));
-        actions.push(run(Phase::Swap, "chmod", &["600", &path]));
-        actions.push(run(Phase::Swap, "mkswap", &[&path]));
-        actions.push(ExecutionAction::Swapon { target: path });
+        post.push(run(Phase::Swap, "fallocate", &["-l", &size, &path]));
+        post.push(run(Phase::Swap, "chmod", &["600", &path]));
+        post.push(run(Phase::Swap, "mkswap", &[&path]));
+        post.push(ExecutionAction::Swapon { target: path });
     }
 
-    actions
+    StructuredActions {
+        pre,
+        format_groups,
+        post,
+    }
 }
 
 /// The programs `actions` run, plus `umount` for rolling mounts back.
