@@ -75,7 +75,12 @@ enum ExecutionAction {
     /// Activate a swap device or file (recfstab writes its fstab entry from /proc/swaps).
     Swapon { target: String },
     /// Open a LUKS2 container apply just made, for formatting and mounting.
-    LuksOpen { partition: String, mapper: String },
+    LuksOpen {
+        partition: String,
+        mapper: String,
+        key_file: String,
+        key_slot: Option<u8>,
+    },
 }
 
 fn run(phase: Phase, program: &str, args: &[&str]) -> ExecutionAction {
@@ -418,40 +423,83 @@ fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Ve
     let label = change.role.and_then(Role::luks_label).unwrap_or("LUKS");
     let key_file = passphrase::passphrase_path();
     let recovery = passphrase::recovery_path();
-    let mut actions = vec![
-        run(
+    let mut actions = vec![run(
+        Phase::Format,
+        "cryptsetup",
+        &[
+            "luksFormat",
+            "--type",
+            "luks2",
+            "--batch-mode",
+            "--cipher",
+            "aes-xts-plain64",
+            "--key-size",
+            "512",
+            "--pbkdf",
+            "argon2id",
+            // These are cryptsetup's LUKS2 defaults, written out: they cap
+            // memory at 1 GiB and threads at 4 and aim at 2 s per try. The
+            // unlock time is still benchmarked on this machine, which goes
+            // lower when it is slower, has fewer CPUs, or 1 GiB is more than
+            // half its memory, so it can always open its own disk.
+            "--pbkdf-memory",
+            "1048576",
+            "--pbkdf-parallel",
+            "4",
+            "--iter-time",
+            "2000",
+            "--label",
+            label,
+            "--key-file",
+            &key_file,
+            device,
+        ],
+    )];
+    let (open_key, open_slot) = if mode == crate::types::InstallMode::Ab {
+        // Add slot 2 (disk.key, pbkdf2-1000) first, then use slot 2 to unlock
+        // when adding slot 1 (recovery) and opening the container: identical
+        // on-disk slots (0=passphrase, 1=recovery, 2=disk.key) while skipping
+        // two redundant Argon2id unlocks per partition.
+        let disk_key = passphrase::disk_key_path();
+        actions.push(run(
             Phase::Format,
             "cryptsetup",
             &[
-                "luksFormat",
-                "--type",
-                "luks2",
-                "--batch-mode",
-                "--cipher",
-                "aes-xts-plain64",
-                "--key-size",
-                "512",
+                "luksAddKey",
+                "--key-file",
+                &key_file,
+                "--key-slot",
+                "2",
                 "--pbkdf",
-                "argon2id",
-                // These are cryptsetup's LUKS2 defaults, written out: they cap
-                // memory at 1 GiB and threads at 4 and aim at 2 s per try. The
-                // unlock time is still benchmarked on this machine, which goes
-                // lower when it is slower, has fewer CPUs, or 1 GiB is more than
-                // half its memory, so it can always open its own disk.
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+                device,
+                &disk_key,
+            ],
+        ));
+        actions.push(run(
+            Phase::Format,
+            "cryptsetup",
+            &[
+                "luksAddKey",
+                "--key-file",
+                &disk_key,
+                "--key-slot",
+                "1",
                 "--pbkdf-memory",
                 "1048576",
                 "--pbkdf-parallel",
                 "4",
                 "--iter-time",
                 "2000",
-                "--label",
-                label,
-                "--key-file",
-                &key_file,
                 device,
+                &recovery,
             ],
-        ),
-        run(
+        ));
+        (disk_key, Some(2))
+    } else {
+        actions.push(run(
             Phase::Format,
             "cryptsetup",
             &[
@@ -467,29 +515,14 @@ fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Ve
                 device,
                 &recovery,
             ],
-        ),
-    ];
-    if mode == crate::types::InstallMode::Ab {
-        let disk_key = passphrase::disk_key_path();
-        actions.push(run(
-            Phase::Format,
-            "cryptsetup",
-            &[
-                "luksAddKey",
-                "--key-file",
-                &key_file,
-                "--pbkdf",
-                "pbkdf2",
-                "--pbkdf-force-iterations",
-                "1000",
-                device,
-                &disk_key,
-            ],
         ));
-    }
+        (key_file.clone(), None)
+    };
     actions.push(ExecutionAction::LuksOpen {
         partition: device.to_string(),
         mapper: mapper.clone(),
+        key_file: open_key,
+        key_slot: open_slot,
     });
     let fs_label = change
         .after
@@ -764,17 +797,19 @@ fn run_action(
                 ));
             }
         }
-        ExecutionAction::LuksOpen { partition, mapper } => {
-            let output = Command::new("cryptsetup")
-                .args([
-                    "open",
-                    "--allow-discards",
-                    "--persistent",
-                    "--key-file",
-                    &passphrase::passphrase_path(),
-                    partition,
-                    mapper,
-                ])
+        ExecutionAction::LuksOpen {
+            partition,
+            mapper,
+            key_file,
+            key_slot,
+        } => {
+            let mut cmd = Command::new("cryptsetup");
+            cmd.args(["open", "--allow-discards", "--persistent"]);
+            if let Some(slot) = key_slot {
+                cmd.args(["--key-slot", &slot.to_string()]);
+            }
+            let output = cmd
+                .args(["--key-file", key_file, partition, mapper])
                 .output()
                 .map_err(|err| {
                     fail(
@@ -849,6 +884,7 @@ fn wait_for_partition_devices(plan: &PartitionPlan, timeout: Duration) -> Result
     };
 
     let start = Instant::now();
+    let mut delay_ms = 20u64;
     loop {
         let kernel = kernel_partition_names(&plan.disk.path)?;
         let missing_nodes = devices
@@ -880,7 +916,8 @@ fn wait_for_partition_devices(plan: &PartitionPlan, timeout: Duration) -> Result
             ));
         }
 
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(delay_ms));
+        delay_ms = (delay_ms * 2).min(250);
     }
 }
 
@@ -899,18 +936,29 @@ impl ExecutionAction {
         match self {
             ExecutionAction::Run { program, args, .. } => (program.clone(), args.clone()),
             ExecutionAction::VerifyPartitions => ("verify-partitions".to_string(), Vec::new()),
-            ExecutionAction::LuksOpen { partition, mapper } => (
-                "cryptsetup".to_string(),
-                vec![
+            ExecutionAction::LuksOpen {
+                partition,
+                mapper,
+                key_file,
+                key_slot,
+            } => {
+                let mut args = vec![
                     "open".to_string(),
                     "--allow-discards".to_string(),
                     "--persistent".to_string(),
+                ];
+                if let Some(slot) = key_slot {
+                    args.push("--key-slot".to_string());
+                    args.push(slot.to_string());
+                }
+                args.extend([
                     "--key-file".to_string(),
-                    passphrase::passphrase_path(),
+                    key_file.clone(),
                     partition.clone(),
                     mapper.clone(),
-                ],
-            ),
+                ]);
+                ("cryptsetup".to_string(), args)
+            }
             ExecutionAction::Mount { device, target, options } => {
                 let mut args = Vec::new();
                 if let Some(options) = options {
