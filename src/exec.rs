@@ -152,7 +152,10 @@ pub fn execute_plan(
             _ => None,
         })
         .collect();
-    let handoff = build_handoff(plan, mounted, swaps).inspect_err(|_| passphrase::remove_secrets())?;
+    let handoff = build_handoff(plan, mounted, swaps).inspect_err(|_| {
+        passphrase::remove_secrets();
+        passphrase::remove_disk_key();
+    })?;
 
     let steps = if opts.dry_run {
         actions.iter().map(|action| action.record(true)).collect()
@@ -165,6 +168,7 @@ pub fn execute_plan(
                 Err(err) => {
                     let err = rollback(err, &activated);
                     passphrase::remove_secrets();
+                    passphrase::remove_disk_key();
                     return Err(err);
                 }
             };

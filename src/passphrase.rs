@@ -292,7 +292,7 @@ pub fn write_run_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8
     let written = write_files(passphrase, recovery, disk_key);
     if written.is_err() {
         remove_secrets();
-        let _ = fs::remove_file(Path::new(RUN_DIR).join(DISK_KEY_NAME));
+        remove_disk_key();
     }
     written
 }
@@ -343,6 +343,11 @@ pub fn remove_secrets() {
     for name in [PASSPHRASE_NAME, RECOVERY_NAME] {
         let _ = fs::remove_file(Path::new(RUN_DIR).join(name));
     }
+}
+
+/// Delete the disk key too, for a failure before apply hands it off.
+pub fn remove_disk_key() {
+    let _ = fs::remove_file(Path::new(RUN_DIR).join(DISK_KEY_NAME));
 }
 
 /// The run's passphrase file, for cryptsetup's `--key-file`.
