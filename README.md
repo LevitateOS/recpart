@@ -36,8 +36,8 @@ step after them.
 none), every partition (number, start, size, type GUID, name, filesystem,
 filesystem label and UUID, used space, mounts, and the sizes recpart could
 resize it to, or why it can't: XFS only grows, swap holds nothing to keep,
-a mounted filesystem isn't resized) and the free gaps. recpart resizes ext2/3/4,
-FAT and NTFS, unmounted. Used space of an unmounted filesystem needs root
+a mounted filesystem isn't resized) and the free gaps. recpart resizes ext2/3/4
+and NTFS, unmounted. Used space of an unmounted filesystem needs root
 (dumpe2fs, `fsck.fat -n`, `ntfsresize --info`).
 
 `signatures` lists what is written on the whole disk itself, outside any
@@ -96,8 +96,8 @@ the disk, with `offset_bytes` 0. The table's own signatures (`gpt`, `PMBR`,
   points used twice, 4 KiB alignment, and the EFI partition (FAT, an EFI
   system partition, with room for the mode's kernels: 128 MiB per root plus
   8 MiB) are checked too. A kept EFI partition (dual boot) is mounted, not
-  formatted. Resizes: ext4 (`e2fsck -f` + `resize2fs`, offline), FAT
-  (`fatresize`) and NTFS (`ntfsresize`, which refuses a hibernated or unclean
+  formatted. Resizes: ext4 (`e2fsck -f` + `resize2fs`, offline)
+  and NTFS (`ntfsresize`, which refuses a hibernated or unclean
   Windows volume); a shrink keeps the used space plus 10% and 64 MiB.
 
 Either way the plan holds the exact `sfdisk` script (an explicit layout's
@@ -142,7 +142,9 @@ plan with it as JSON values (whitespace and key order don't matter). Any
 difference refuses with E023, naming the first that differs: the disk's
 serial, path or size, its table id, its whole-disk signatures, the mode or
 layout arguments, the partitions (`summary`), or another plan field. A file
-that is not a plan document is E027. `--expect` is optional for scripts, but
+that is not a plan document is E027. With `--encrypt`, the new partitions take
+their GUIDs from that file (`part_uuid`, by partition number), since `plan`
+assigns new random ones each run. `--expect` is optional for scripts, but
 frontends must pass it: without it a disk swapped since the confirm page (a
 USB stick plugged in, `/dev/sdb` now another disk) is what gets erased.
 

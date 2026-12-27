@@ -442,8 +442,6 @@ pub fn min_shrink_bytes(used: u64) -> u64 {
 pub enum ResizeTool {
     /// e2fsck -f, then resize2fs (offline).
     Ext,
-    /// fatresize (it also rewrites the partition's entry; recpart's table write follows).
-    Fat,
     /// ntfsresize (it refuses a hibernated or unclean volume).
     Ntfs,
 }
@@ -451,7 +449,6 @@ pub enum ResizeTool {
 pub fn resize_support(filesystem: Option<&str>) -> Option<ResizeTool> {
     match filesystem? {
         "ext4" | "ext3" | "ext2" => Some(ResizeTool::Ext),
-        "vfat" => Some(ResizeTool::Fat),
         "ntfs" => Some(ResizeTool::Ntfs),
         _ => None,
     }
@@ -583,7 +580,8 @@ fn probe_free_bytes(filesystem: Option<&str>, device: &str) -> Option<u64> {
                 .parse()
                 .ok()?;
             let counts = text.lines().rev().find(|l| l.contains(" clusters"))?;
-            let fraction = counts.split_whitespace().find(|w| w.contains('/'))?;
+            // The line starts with the device path, so the counts are the last word with a '/'.
+            let fraction = counts.split_whitespace().rfind(|w| w.contains('/'))?;
             let (used, total) = fraction.split_once('/')?;
             let used: u64 = used.parse().ok()?;
             let total: u64 = total.parse().ok()?;

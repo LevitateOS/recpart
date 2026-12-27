@@ -667,7 +667,6 @@ fn resize_actions(change: &PartitionChange) -> Vec<ExecutionAction> {
             };
             vec![fsck, resize]
         }
-        ResizeTool::Fat => vec![run(Phase::Resize, "fatresize", &["--force-yes", "--size", &bytes, device])],
         ResizeTool::Ntfs => {
             // The test run refuses a hibernated or unclean volume before anything changes;
             // the real run reads its confirmation from stdin.

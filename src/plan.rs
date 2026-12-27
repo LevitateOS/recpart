@@ -10,6 +10,7 @@ use crate::types::{
     PartitionPlan, PartitionState, PartitionTemplate, Role, ENCRYPTION_FORMAT, PLAN_SCHEMA_VERSION, encrypted_roles,
 };
 use crate::cli::EncryptArgs;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::policy::MIB as MB;
@@ -21,6 +22,18 @@ pub fn build_plan(
     mode: InstallMode,
     layout_request: LayoutRequest,
     encrypt: &EncryptArgs,
+) -> Result<PartitionPlan> {
+    build_confirmed_plan(inventory, mode, layout_request, encrypt, &BTreeMap::new())
+}
+
+/// [`build_plan`], with the GUIDs a confirmed plan assigned to its encrypted
+/// partitions, by partition number (`apply --expect`).
+pub fn build_confirmed_plan(
+    inventory: &InspectResult,
+    mode: InstallMode,
+    layout_request: LayoutRequest,
+    encrypt: &EncryptArgs,
+    confirmed_guids: &BTreeMap<u32, String>,
 ) -> Result<PartitionPlan> {
     let disk = inventory.disk.target.clone();
     let disk_mb = disk.size_bytes / MB;
@@ -36,7 +49,7 @@ pub fn build_plan(
     }
 
     let encryption = encrypted_plan(mode, encrypt);
-    let summary = template_summary(inventory, &partitions, encryption.as_ref())?;
+    let summary = template_summary(inventory, &partitions, encryption.as_ref(), confirmed_guids)?;
     let sfdisk_script = sfdisk_script_for(&partitions, &summary);
 
     Ok(PartitionPlan {
@@ -117,12 +130,14 @@ fn is_encrypted(encryption: Option<&EncryptionPlan>, role: Option<Role>) -> bool
 
 /// A template erases every partition on the disk and creates its own, one
 /// after another from 1 MiB, the last taking the rest (as sfdisk places them).
-/// An encrypted partition's GUID is assigned here, so its PARTUUID (and its
-/// mapping name) is known before apply runs.
+/// An encrypted partition's GUID is assigned here (the confirmed plan's for
+/// that number, else a new one), so its PARTUUID (and its mapping name) is
+/// known before apply runs.
 fn template_summary(
     inventory: &InspectResult,
     partitions: &[PartitionTemplate],
     encryption: Option<&EncryptionPlan>,
+    confirmed_guids: &BTreeMap<u32, String>,
 ) -> Result<Vec<PartitionChange>> {
     let sector = u64::from(inventory.disk.target.logical_sector_bytes);
     let (mut start, end) = crate::inspect::new_gpt_usable(inventory.disk.target.size_bytes, sector);
@@ -146,7 +161,12 @@ fn template_summary(
             .unwrap_or_else(|| crate::inspect::align_down(end, MB).saturating_sub(start));
         let role = crate::types::Role::from_template_name(&part.name);
         let encrypted = is_encrypted(encryption, role);
-        let part_uuid = encrypted.then(new_guid).transpose()?;
+        let part_uuid = encrypted
+            .then(|| match confirmed_guids.get(&u32::from(part.index)) {
+                Some(guid) => Ok(guid.clone()),
+                None => new_guid(),
+            })
+            .transpose()?;
         created.push(PartitionChange {
             number: u32::from(part.index),
             device: partition_device(&inventory.disk.target.path, part.index.into()),

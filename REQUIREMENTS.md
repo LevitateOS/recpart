@@ -171,7 +171,7 @@ FAT with room for the mode's kernels. Each refusal MUST carry its code and a
 remediation.
 
 **REQ-MODE-052**: recpart MUST resize only filesystems it can resize safely
-(ext4 offline, FAT, NTFS) and MUST refuse a shrink below the used space or
+(ext4 offline, NTFS) and MUST refuse a shrink below the used space or
 with the used space unknown.
 
 **REQ-MODE-053**: An existing EFI partition MAY be reused (dual boot); it MUST

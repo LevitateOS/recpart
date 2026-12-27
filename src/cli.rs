@@ -2,7 +2,7 @@ use crate::error::{ErrorCode, RecpartError, Result};
 use crate::exec::execute_plan;
 use crate::inspect::{inspect_disk, load_inventory, MIB};
 use crate::manual::build_manual_plan;
-use crate::plan::build_plan;
+use crate::plan::build_confirmed_plan;
 use crate::preflight::list_disk_inventory;
 use crate::types::{
     ApplyOptions, DiskSignature, InspectResult, InstallMode, LayoutRequest, ManualLayout,
@@ -10,6 +10,7 @@ use crate::types::{
 };
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -132,8 +133,9 @@ pub struct ApplyArgs {
 
     /// The plan the user confirmed (what `plan --json` printed for the same
     /// arguments): apply refuses (E023) unless the disk gives that exact plan
-    /// again, so a swapped or changed disk is never written. Frontends must
-    /// pass it; scripts may omit it.
+    /// again, so a swapped or changed disk is never written. New encrypted
+    /// partitions take their GUIDs from it. Frontends must pass it; scripts
+    /// may omit it.
     #[arg(long, value_name = "FILE")]
     pub expect: Option<PathBuf>,
 }
@@ -255,7 +257,7 @@ fn describe_signatures(signatures: &[DiskSignature]) -> String {
 }
 
 fn run_plan(args: PlanArgs, json: bool) -> Result<()> {
-    let plan = plan_for(&args)?;
+    let plan = plan_for(&args, None)?;
 
     if json {
         println!("{}", to_json(&plan));
@@ -366,7 +368,41 @@ fn inventory_of(disk: &std::path::Path, recorded: Option<&std::path::Path>) -> R
     Ok(inventory)
 }
 
-fn plan_for(args: &PlanArgs) -> Result<crate::types::PartitionPlan> {
+/// The GUIDs `expected` assigns to new encrypted partitions, by partition
+/// number. Only well-formed GUIDs that occur once, and on no partition of the
+/// disk, are taken; a partition left without one gets a new GUID, so the
+/// comparison with `expected` then fails.
+fn confirmed_guids(expected: &serde_json::Value, inventory: &InspectResult) -> BTreeMap<u32, String> {
+    let well_formed = |guid: &str| {
+        guid.len() == 36
+            && guid.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+    };
+    let rows: Vec<(u32, &str)> = expected["summary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["change"] == "created" && row["encrypted"] == true)
+        .filter_map(|row| Some((u32::try_from(row["number"].as_u64()?).ok()?, row["part_uuid"].as_str()?)))
+        .filter(|(_, guid)| well_formed(guid))
+        .collect();
+    rows.iter()
+        .filter(|(_, guid)| {
+            rows.iter().filter(|(_, other)| other.eq_ignore_ascii_case(guid)).count() == 1
+                && !inventory
+                    .partitions
+                    .iter()
+                    .any(|p| p.part_uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(guid)))
+        })
+        .map(|(number, guid)| (*number, guid.to_string()))
+        .collect()
+}
+
+/// The plan the arguments give for the disk as it is now; `expected` is the
+/// plan `apply --expect` was given.
+fn plan_for(args: &PlanArgs, expected: Option<&serde_json::Value>) -> Result<crate::types::PartitionPlan> {
     let inventory = inventory_of(&args.disk, args.inventory.as_deref())?;
     // A passphrase file is checked now, so `plan` refuses a bad one before
     // anything is reviewed; `plan` never asks on the terminal.
@@ -374,9 +410,10 @@ fn plan_for(args: &PlanArgs) -> Result<crate::types::PartitionPlan> {
         let passphrase = crate::passphrase::read_from_file(path)?;
         crate::passphrase::validate(&passphrase, args.encrypt.short_passphrase)?;
     }
+    let guids = expected.map(|plan| confirmed_guids(plan, &inventory)).unwrap_or_default();
     match &args.layout_file {
-        Some(path) => build_manual_plan(&inventory, args.mode, read_layout(path)?, &args.encrypt),
-        None => build_plan(&inventory, args.mode, args.layout.clone(), &args.encrypt),
+        Some(path) => build_manual_plan(&inventory, args.mode, read_layout(path)?, &args.encrypt, &guids),
+        None => build_confirmed_plan(&inventory, args.mode, args.layout.clone(), &args.encrypt, &guids),
     }
 }
 
@@ -386,9 +423,8 @@ fn plan_for(args: &PlanArgs) -> Result<crate::types::PartitionPlan> {
 const IDENTITY_FIELDS: &[&str] = &["disk_serial", "disk", "table_id", "erased_signatures"];
 const ARGUMENT_FIELDS: &[&str] = &["mode", "layout_request", "manual_layout", "encryption"];
 
-/// `apply --expect`: the plan built from the disk now is the one the user
-/// confirmed, compared as JSON values (whitespace and key order aside).
-fn check_expected_plan(plan: &PartitionPlan, path: &std::path::Path) -> Result<()> {
+/// The `apply --expect` file: a plan document of this schema version.
+fn read_expected_plan(path: &std::path::Path) -> Result<serde_json::Value> {
     let invalid = |observed: String| {
         RecpartError::new(
             ErrorCode::InvalidExpectedPlan,
@@ -400,9 +436,9 @@ fn check_expected_plan(plan: &PartitionPlan, path: &std::path::Path) -> Result<(
     };
     let text = std::fs::read_to_string(path).map_err(|err| invalid(err.to_string()))?;
     let expected: serde_json::Value = serde_json::from_str(&text).map_err(|err| invalid(err.to_string()))?;
-    let Some(expected) = expected.as_object() else {
+    if !expected.is_object() {
         return Err(invalid("the JSON is not an object".to_string()));
-    };
+    }
     match expected.get("schema_version").and_then(|v| v.as_u64()) {
         Some(version) if version == u64::from(PLAN_SCHEMA_VERSION) => {}
         other => {
@@ -412,6 +448,13 @@ fn check_expected_plan(plan: &PartitionPlan, path: &std::path::Path) -> Result<(
             )))
         }
     }
+    Ok(expected)
+}
+
+/// `apply --expect`: the plan built from the disk now is the one the user
+/// confirmed, compared as JSON values (whitespace and key order aside).
+fn check_expected_plan(plan: &PartitionPlan, expected: &serde_json::Value, path: &std::path::Path) -> Result<()> {
+    let expected = expected.as_object().expect("read_expected_plan returns an object");
     let fresh = serde_json::to_value(plan).expect("recpart output types serialize to JSON");
     let fresh = fresh.as_object().expect("a plan serializes to a JSON object");
 
@@ -499,9 +542,11 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<()> {
             "Drop --inventory so apply reads the disk itself, or add --dry-run.",
         ));
     }
-    let plan = plan_for(&args.plan)?;
-    if let Some(path) = &args.expect {
-        check_expected_plan(&plan, path)?;
+    // Read before planning: planning takes the encrypted partitions' GUIDs from it.
+    let expected = args.expect.as_deref().map(read_expected_plan).transpose()?;
+    let plan = plan_for(&args.plan, expected.as_ref())?;
+    if let (Some(expected), Some(path)) = (&expected, &args.expect) {
+        check_expected_plan(&plan, expected, path)?;
     }
 
     let result = execute_plan(

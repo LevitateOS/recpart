@@ -156,6 +156,7 @@ pub fn build_manual_plan(
     mode: InstallMode,
     layout: ManualLayout,
     encrypt: &EncryptArgs,
+    confirmed_guids: &BTreeMap<u32, String>,
 ) -> Result<PartitionPlan> {
     let disk = &inventory.disk.target;
     if let Some(expected) = &layout.table_id {
@@ -324,7 +325,7 @@ pub fn build_manual_plan(
         resize_support(origin.filesystem.as_deref()).ok_or_else(|| {
             refuse(
                 ErrorCode::ResizeUnsupported,
-                "recpart resizes ext4, FAT and NTFS filesystems",
+                "recpart resizes ext4 and NTFS filesystems",
                 format!(
                     "{} has filesystem {}",
                     p.what(),
@@ -533,7 +534,7 @@ pub fn build_manual_plan(
 
     check_roles(&planned, mode, disk.physical_sector_bytes)?;
     let swap_file = plan_swap_file(&layout, &planned, mode)?;
-    let encryption = check_encryption(&mut planned, mode, encrypt)?;
+    let encryption = check_encryption(&mut planned, mode, encrypt, confirmed_guids)?;
 
     let mut partitions: Vec<PartitionTemplate> = Vec::new();
     for p in planned.iter().filter(|p| p.role.is_some()) {
@@ -645,12 +646,14 @@ pub fn build_manual_plan(
 /// An explicit layout with `--encrypt`: every encrypted role is formatted
 /// (the template always formats; check_roles already refuses kept roots),
 /// there is no swap partition, and no formatted home or other partition.
-/// Assigns a GUID to every encrypted created partition, pinning its PARTUUID.
+/// Assigns a GUID to every encrypted created partition, pinning its PARTUUID:
+/// the confirmed plan's for that number, else a new one.
 /// `None` for a plain install.
 fn check_encryption(
     planned: &mut [Planned],
     mode: InstallMode,
     encrypt: &EncryptArgs,
+    confirmed_guids: &BTreeMap<u32, String>,
 ) -> Result<Option<EncryptionPlan>> {
     if !encrypt.encrypt {
         return Ok(None);
@@ -691,7 +694,10 @@ fn check_encryption(
             ));
         }
         if p.change == ChangeKind::Created && p.uuid.is_none() {
-            p.uuid = Some(new_guid()?);
+            p.uuid = Some(match confirmed_guids.get(&p.number) {
+                Some(guid) => guid.clone(),
+                None => new_guid()?,
+            });
         }
     }
     Ok(Some(plan))
@@ -882,7 +888,7 @@ fn check_roles(planned: &[Planned], mode: InstallMode, physical_sector: u32) -> 
                             "the reused EFI partition has {need} MiB free for the {mode} kernels and boot loader"
                         ),
                         format!("{} has {} MiB free", p.what(), free / MIB),
-                        "Free space on it, grow it, or create a new EFI partition (use mutable mode for one kernel).",
+                        "Free space on it, or create a new EFI partition (use mutable mode for one kernel).",
                     ));
                 }
             }
