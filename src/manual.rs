@@ -4,7 +4,9 @@
 //! start, size, type, UUID, name and attributes.
 
 use crate::error::{ErrorCode, RecpartError, Result};
-use crate::inspect::{align_down, free_gaps, min_shrink_bytes, resize_support, MIB};
+use crate::inspect::{
+    align_down, free_gaps, min_shrink_bytes, missing_probe, resize_support, MIB,
+};
 use crate::plan::partition_device;
 use crate::policy::{
     efi_boot_files_mb, DEFAULT_AB_MIN_STATE_MB, DEFAULT_MUTABLE_MIN_ROOT_MB, MIN_AB_ROOT_MB,
@@ -379,7 +381,10 @@ pub fn build_manual_plan(
                     ErrorCode::ShrinkBelowUsed,
                     format!("the used space of {} is known before it shrinks", p.what()),
                     "the used space could not be read",
-                    "Run recpart as root so it can read the filesystem, and check it is not damaged.",
+                    match missing_probe(origin.filesystem.as_deref()) {
+                        Some(program) => format!("Install '{program}' and re-run recpart."),
+                        None => "Run recpart as root so it can read the filesystem, and check it is not damaged.".to_string(),
+                    },
                 )
             })?;
             let min = min_shrink_bytes(used);
@@ -886,7 +891,10 @@ fn check_roles(planned: &[Planned], mode: InstallMode, physical_sector: u32) -> 
                         ErrorCode::EfiUnsuitable,
                         "the free space of the reused EFI partition is known",
                         format!("the used space of {} could not be read", p.what()),
-                        "Run recpart as root so it can read the EFI partition.",
+                        match missing_probe(origin.filesystem.as_deref()) {
+                            Some(program) => format!("Install '{program}' and re-run recpart."),
+                            None => "Run recpart as root so it can read the EFI partition.".to_string(),
+                        },
                     )
                 })?;
                 let free = p.size.saturating_sub(used);

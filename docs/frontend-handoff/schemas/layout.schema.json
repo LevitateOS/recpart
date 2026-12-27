@@ -262,7 +262,7 @@
         },
         {
           "const": "home",
-          "description": "/home (ext4).",
+          "description": "The home folders, at /var/home, where /home points (ext4).",
           "type": "string"
         },
         {

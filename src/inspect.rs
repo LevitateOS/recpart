@@ -8,7 +8,7 @@
 
 use crate::error::{ErrorCode, RecpartError, Result};
 use crate::plan::partition_device;
-use crate::preflight::{lsblk, query_disk};
+use crate::preflight::{lsblk, query_disk, tool_in_path};
 use crate::types::{
     DiskInventory, DiskSignature, FreeGap, InspectResult, PartitionInfo, TableType,
     INSPECT_SCHEMA_VERSION,
@@ -438,9 +438,25 @@ fn resize_blocker(part: &PartitionInfo) -> Option<String> {
         ));
     }
     if reasons.is_empty() && part.used_bytes.is_none() {
-        reasons.push("recpart couldn't read how much of it is in use (that needs root)".to_string());
+        let why = match missing_probe(part.filesystem.as_deref()) {
+            Some(program) => format!("{program} is missing"),
+            None => "that needs root".to_string(),
+        };
+        reasons.push(format!("recpart couldn't read how much of it is in use ({why})"));
     }
     (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+/// The program that reads how much of this filesystem is in use, when it is
+/// not on PATH.
+pub(crate) fn missing_probe(filesystem: Option<&str>) -> Option<&'static str> {
+    let program = match filesystem? {
+        "ext4" | "ext3" | "ext2" => "dumpe2fs",
+        "vfat" => "fsck.fat",
+        "ntfs" => "ntfsresize",
+        _ => return None,
+    };
+    (!tool_in_path(program)).then_some(program)
 }
 
 pub fn min_shrink_bytes(used: u64) -> u64 {

@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Mode-aware partition planning and apply backend for LevitateOS"
+description = "Preview and apply disk partitioning for installing LevitateOS, EmberOS and AcornOS"
+repository = "https://github.com/LevitateOS/recpart"
 
 [dependencies]
 anyhow = { workspace = true, optional = true }

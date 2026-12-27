@@ -5,12 +5,13 @@
 //! first line). recpart copies it into its own `/run/recpart/passphrase`
 //! (0600) and never deletes the caller's file. The recovery key and the disk
 //! key are made fresh for every install; only the disk key survives apply
-//! (for `recab init --disk-key`).
+//! (for `recab init --disk-key`). While apply runs, SIGINT, SIGTERM and
+//! SIGHUP delete the key files before the process ends.
 
 use crate::error::{ErrorCode, RecpartError, Result};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 /// recpart's own run directory, on the live system's tmpfs.
@@ -285,6 +286,36 @@ pub fn show_recovery_key(key: &[u8]) -> String {
         .join(" ")
 }
 
+/// Delete the run's key files, then end as the signal does.
+extern "C" fn delete_and_end(signal: libc::c_int) {
+    let files = [
+        c"/run/recpart/passphrase",
+        c"/run/recpart/recovery",
+        c"/run/recpart/disk.key",
+    ];
+    // SAFETY: unlink, signal and raise are async-signal-safe, and the paths are
+    // constants.
+    unsafe {
+        for file in files {
+            libc::unlink(file.as_ptr());
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Set what SIGINT, SIGTERM and SIGHUP do; one that is ignored stays ignored.
+fn on_ending_signals(handler: libc::sighandler_t) {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: `handler` is SIG_DFL or `delete_and_end`.
+        unsafe {
+            if libc::signal(signal, handler) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
 /// Make `/run/recpart` (0700) and write the run's own key files (0600):
 /// the passphrase, the recovery key and, on A/B, the disk key. When one fails,
 /// the files already written are deleted again.
@@ -307,27 +338,36 @@ fn write_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8]>) -> R
             "Run apply as root on the live system.",
         )
     })?;
-    fs::set_permissions(RUN_DIR, fs::Permissions::from_mode(0o700)).ok();
+    fs::set_permissions(RUN_DIR, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        RecpartError::new(
+            ErrorCode::Internal,
+            "passphrase",
+            format!("'{RUN_DIR}' keeps its 0700 mode"),
+            err.to_string(),
+            "Run apply as root on the live system.",
+        )
+    })?;
+    on_ending_signals(delete_and_end as extern "C" fn(libc::c_int) as libc::sighandler_t);
     let write = |name: &str, bytes: &[u8]| -> Result<()> {
         let path = Path::new(RUN_DIR).join(name);
-        fs::write(&path, bytes).map_err(|err| {
-            RecpartError::new(
-                ErrorCode::Internal,
-                "passphrase",
-                format!("'{}' is writable", path.display()),
-                err.to_string(),
-                "Run apply as root on the live system.",
-            )
-        })?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-            RecpartError::new(
-                ErrorCode::Internal,
-                "passphrase",
-                format!("'{}' keeps its 0600 mode", path.display()),
-                err.to_string(),
-                "Run apply as root on the live system.",
-            )
-        })
+        // A new file, closed to others from the start; one an earlier run left
+        // goes first.
+        let _ = fs::remove_file(&path);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| file.write_all(bytes))
+            .map_err(|err| {
+                RecpartError::new(
+                    ErrorCode::Internal,
+                    "passphrase",
+                    format!("'{}' is writable", path.display()),
+                    err.to_string(),
+                    "Run apply as root on the live system.",
+                )
+            })
     };
     write(PASSPHRASE_NAME, passphrase)?;
     write(RECOVERY_NAME, recovery)?;
@@ -343,6 +383,8 @@ pub fn remove_secrets() {
     for name in [PASSPHRASE_NAME, RECOVERY_NAME] {
         let _ = fs::remove_file(Path::new(RUN_DIR).join(name));
     }
+    // After this the disk key stays for `recab init`, also through a signal.
+    on_ending_signals(libc::SIG_DFL);
 }
 
 /// Delete the disk key too, for a failure before apply hands it off.

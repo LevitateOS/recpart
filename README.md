@@ -1,27 +1,55 @@
 # recpart
 
-Partition planning and apply backend for LevitateOS install flows.
+Prepare a disk for LevitateOS, EmberOS or AcornOS: see what is on it, preview every change, then partition, format and mount it.
 
-## Scope
+`apply` writes nothing without `--confirm DESTROY`, and every change can be previewed first. recpart can take a whole disk, or keep what is there: it can shrink a Windows (NTFS) or ext4 partition and install next to it, reuse an existing EFI partition, and encrypt the new system with LUKS2.
 
-`recpart` is responsible for partitioning, formatting, and mount orchestration only.
-It does not perform full OS installation.
+It makes one of two layouts:
 
-## Frontend
+- `ab` (the default): two root partitions. The one you run is locked and changes go into the other one, so you can go back to the root you came from.
+- `mutable`: one ordinary writable root.
 
-An interactive flow over recpart's JSON lives at `tools/tui/apps/install/disk-plan`;
-both live ISOs ship it as the `disk-plan` command, one of the helper apps beside
-the installation guide. Using it is an alternative to the manual commands, not a
-step after them.
+recpart is on the live ISOs, so to install a system you do not need this repository. The live ISOs also have `disk-plan`, a guided screen that uses recpart; use one or the other.
 
-## Goals
+## Use
 
-- Provide a safe disk partition workflow for backend consumers.
-- Support two layout modes:
-  - `ab` (default): A/B layout: two roots, the booted one locked and the other unlocked.
-  - `mutable`: classic mutable root layout.
-- Preview exact commands/scripts before destructive actions.
-- Fail fast with explicit diagnostics and remediation.
+Run these as root:
+
+```sh
+recpart list-disks
+recpart inspect --disk /dev/sda
+recpart plan --disk /dev/sda --mode ab
+recpart apply --disk /dev/sda --mode ab --dry-run
+```
+
+These four change nothing. To write to the disk, save the plan you read and apply exactly that one:
+
+```sh
+recpart plan --disk /dev/sda --mode ab --json > plan.json
+recpart apply --disk /dev/sda --mode ab --expect plan.json --confirm DESTROY
+```
+
+Without `--layout` this erases the whole disk. With `--expect`, `apply` refuses when the disk no longer gives the same plan. Afterwards the new system's partitions are mounted at `/mnt`, ready for [`recstrap`](https://github.com/LevitateOS/recstrap).
+
+Every command takes `--json` for scripts and `--help` for its options.
+
+## Requirements
+
+- Linux on x86_64, and root for reading used space and for `apply`
+- util-linux (`lsblk`, `sfdisk`, `wipefs`, `blkid`, `mount`, `swapon`, `mkswap`, `fallocate`), `udevadm`, e2fsprogs and dosfstools
+- ntfs-3g's `ntfsresize` to resize a Windows partition, cryptsetup for `--encrypt`
+
+## Building
+
+recpart is built inside the LevitateOS repository, with the crates it shares (Linux x86_64, Rust 1.93 or newer):
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recpart
+```
+
+The program is `target/release/recpart`.
 
 ## Non-Goals
 
@@ -136,6 +164,9 @@ manual layout with `--encrypt` refuses a `swap` partition (keep swap in a
 partition (the initramfs opens only the root, `/var` and the other root) and,
 in mutable mode, a `state` partition (only the root is encrypted there, so
 `/var` stays on it). Without `--encrypt` the install is plain, exactly as before.
+`apply` keeps its own copies of the key files in `/run/recpart`, readable by root alone, and
+deletes them when it ends, also through SIGINT, SIGTERM or SIGHUP; only the disk key of a
+finished A/B install stays.
 
 `apply` plans again from the disk as it is now. `--expect <file>` ties it to
 the plan the user confirmed: the file is what `plan --json` printed for the
@@ -150,13 +181,7 @@ assigns new random ones each run. `--expect` is optional for scripts, but
 frontends must pass it: without it a disk swapped since the confirm page (a
 USB stick plugged in, `/dev/sdb` now another disk) is what gets erased.
 
-The installer's next steps (recstrap, recfstab, recchroot) are the installer
-UI's and live docs'.
-
-`--inventory <file>` plans and dry-runs against a recorded `inspect --json`
-document instead of the disk (the live-disk checks are skipped and the dry
-run says so); a real apply refuses it. disk-plan's stand-in
-(`tools/tui/apps/install/disk-plan/fixtures`) records its documents this way.
+`--inventory <file>` plans and dry-runs against a saved `inspect --json` document instead of the disk, so you can try a layout without the disk or without root. The checks of the live disk are skipped and the dry run says so; a real `apply` refuses it.
 
 ## Integration Contract
 
@@ -167,5 +192,8 @@ run says so); a real apply refuses it. disk-plan's stand-in
 
 ## Error Codes
 
-Every failure reports an `E0NN` code (also the exit status and the JSON `code`) and a remediation. The codes are defined once, in [`src/error.rs`](src/error.rs); E014 to E026 cover the explicit layout, resizes and swap; E023 also covers `apply --expect` finding a different plan, and E027 an unreadable `--expect` file.
+Every failure reports an `E0NN` code (also the exit status and the JSON `code`) and a remediation. The codes are defined once, in [`src/error.rs`](src/error.rs); E014 to E026 cover the explicit layout, resizes and swap; E023 also covers `apply --expect` finding a different plan, E027 is an unreadable `--expect` file, and E028 a passphrase that is empty, cannot be typed at the boot prompt, is too short or cannot be read.
 
+## License
+
+MIT OR Apache-2.0, at your choice: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).

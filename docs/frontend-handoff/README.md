@@ -1,6 +1,6 @@
-# recpart Frontend Handoff
+# Building a front end on recpart
 
-This directory defines the backend contract frontend/TUI consumers should use.
+recpart prints JSON for every command, so a graphical or terminal installer can use it. This page says in which order to call it; the schemas are in `schemas/`.
 
 ## Contract Policy
 
@@ -33,7 +33,9 @@ This directory defines the backend contract frontend/TUI consumers should use.
 - Request dry run first (`recpart apply --dry-run --json ...`)
 - Show steps + destructive confirmation UI, built from the plan's `summary`
   (erased, created, resized, formatted, untouched)
-- Execute real apply with confirmation token
+- Run the real apply with `--expect <file>`, the plan the person confirmed, and
+  `--confirm DESTROY`. With `--expect`, recpart refuses when the disk changed or
+  was swapped since the confirmation.
 
 ## Primary Files
 

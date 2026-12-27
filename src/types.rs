@@ -472,7 +472,7 @@ pub enum Role {
     RootB,
     /// The persistent /var: the A/B state partition, or a mutable install's own /var (ext4).
     State,
-    /// /home (ext4).
+    /// The home folders, at /var/home, where /home points (ext4).
     Home,
     /// A swap partition, activated with swapon.
     Swap,

@@ -10,6 +10,8 @@ use crate::types::{Filesystem, InstallMode, LayoutRequest, PartitionTemplate, Re
 pub const ESP_MOUNT: &str = "/boot";
 /// Where the persistent state partition is mounted (recab keeps its state there).
 pub const STATE_MOUNT: &str = "/var";
+/// Where a home partition is mounted: the image's /home is a link to it.
+pub const HOME_MOUNT: &str = "/var/home";
 /// The installed system's root.
 pub const ROOT_MOUNT: &str = "/";
 /// Where the install mounts the new system by default.
@@ -58,7 +60,7 @@ impl Role {
             Role::Root | Role::RootA => Some(ROOT_MOUNT),
             Role::RootB | Role::Swap | Role::Other => None,
             Role::State => Some(STATE_MOUNT),
-            Role::Home => Some("/home"),
+            Role::Home => Some(HOME_MOUNT),
         }
     }
 
