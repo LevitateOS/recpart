@@ -211,7 +211,7 @@ pub fn resolve_layout_request(
 
     let mut resolved = defaults;
     if let Some(efi) = request.efi_size_mb {
-        resolved.efi_size_mb = validate_positive("efi_size_mb", efi)?;
+        resolved.efi_size_mb = validate_efi(mode, efi)?;
     }
 
     match mode {
@@ -348,6 +348,23 @@ fn validate_ab_root(field: &str, value: u32) -> Result<u32> {
                 "Use --{} >= {MIN_AB_ROOT_MB}: a root holds the installed system ({AB_INSTALLED_MB} MiB with the default software) and room for Recipe to stage a change.",
                 field.replace('_', "-")
             ),
+        ));
+    }
+    Ok(value)
+}
+
+/// The template formats its EFI partition, so it has the same minimum as a
+/// new one in an explicit layout.
+fn validate_efi(mode: InstallMode, value: u32) -> Result<u32> {
+    let need = efi_boot_files_mb(mode);
+    let min = need.max(MIN_NEW_EFI_MB);
+    if u64::from(value) < min {
+        return Err(RecpartError::new(
+            ErrorCode::EfiUnsuitable,
+            "policy",
+            format!("a new EFI partition is at least {min} MiB ({need} MiB of kernels and boot loader for {mode})"),
+            format!("efi_size_mb={value}"),
+            format!("Use --efi-size-mb >= {min}, or leave it out."),
         ));
     }
     Ok(value)

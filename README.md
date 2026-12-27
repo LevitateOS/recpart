@@ -56,9 +56,10 @@ the disk, with `offset_bytes` 0. The table's own signatures (`gpt`, `PMBR`,
   mode EFI is 1 GiB, each root 12 GiB and `/var` (state) the rest, at least
   8 GiB: on a smaller disk the roots shrink (in steps of 256 MiB, never under
   8 GiB each), so the smallest disk is 25 GiB (25,602 MiB; "32 GB" on a box).
-  `--root-a-size-mb` sets both roots (root B is a copy of root A, so it is the
-  same size); a size that leaves `/var` under 8 GiB is refused with the most
-  each root can be. The numbers and what each is measured from are in
+  `--efi-size-mb` is at least 260 MiB (264 in `ab` mode). `--root-a-size-mb`
+  sets both roots (root B is a copy of root A, so it is the same size); a size
+  that leaves `/var` under 8 GiB is refused with the most each root can be.
+  The numbers and what each is measured from are in
   `src/policy.rs`.
 - **An explicit layout** (`--layout <file>`, `-` for stdin): actions on the
   disk `inspect` reported. Partitions no action names stay untouched.
@@ -131,9 +132,10 @@ the end, and stored nowhere), the `key_file` kept for `recab init
 --disk-key` (A/B only) and the `devices`. A passphrase shorter than 8
 characters needs `--short-passphrase` (an empty one is always refused). A
 manual layout with `--encrypt` refuses a `swap` partition (keep swap in a
-`swap_file` inside the encrypted filesystem) and a formatted `home` or
-`other` partition (the initramfs opens only the root, `/var` and the other
-root). Without `--encrypt` the install is plain, exactly as before.
+`swap_file` inside the encrypted filesystem), a formatted `home` or `other`
+partition (the initramfs opens only the root, `/var` and the other root) and,
+in mutable mode, a `state` partition (only the root is encrypted there, so
+`/var` stays on it). Without `--encrypt` the install is plain, exactly as before.
 
 `apply` plans again from the disk as it is now. `--expect <file>` ties it to
 the plan the user confirmed: the file is what `plan --json` printed for the

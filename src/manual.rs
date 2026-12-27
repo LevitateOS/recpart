@@ -645,7 +645,8 @@ pub fn build_manual_plan(
 
 /// An explicit layout with `--encrypt`: every encrypted role is formatted
 /// (the template always formats; check_roles already refuses kept roots),
-/// there is no swap partition, and no formatted home or other partition.
+/// there is no swap partition, no formatted home or other partition, and in
+/// mutable mode no state partition (only the root is encrypted there).
 /// Assigns a GUID to every encrypted created partition, pinning its PARTUUID:
 /// the confirmed plan's for that number, else a new one.
 /// `None` for a plain install.
@@ -675,6 +676,14 @@ fn check_encryption(
             "an encrypted install formats only the root, the other root and /var",
             "the layout formats a home or other partition",
             "The installed initramfs opens only the root, /var and the other root. Keep this partition as it is (`keep`) and set it up after installation, or leave out `--encrypt`.",
+        ));
+    }
+    if mode == InstallMode::Mutable && planned.iter().any(|p| p.role == Some(Role::State)) {
+        return Err(refuse(
+            ErrorCode::InvalidLayout,
+            "an encrypted mutable install keeps /var on the encrypted root",
+            "the layout names a state partition",
+            "Leave /var on the root (no partition with role state, a swap file with location root), or leave out `--encrypt`.",
         ));
     }
     let plan = EncryptionPlan {

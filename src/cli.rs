@@ -105,7 +105,7 @@ pub struct EncryptArgs {
     /// Read the passphrase from FILE (its first line) instead of asking on
     /// the terminal. The passphrase never appears on a command line or in
     /// JSON; this file is the only way to pass one without a terminal.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", requires = "encrypt")]
     pub passphrase_file: Option<PathBuf>,
 
     /// Accept a passphrase shorter than 8 characters (an empty one is still

@@ -148,7 +148,7 @@ pub fn inspect_disk(path: &Path) -> Result<InspectResult> {
     let (usable_start_bytes, usable_end_bytes) = match &sfdisk {
         Some(t) => (
             t.firstlba.map(|lba| lba * sector).unwrap_or(default_start),
-            t.lastlba.map(|lba| (lba + 1) * sector).unwrap_or(default_end),
+            table_end(t.lastlba.map(|lba| (lba + 1) * sector), default_end, table),
         ),
         None if table == TableType::Mbr => (MIB, disk.target.size_bytes),
         None => (default_start, default_end),
@@ -367,6 +367,17 @@ pub fn load_inventory(path: &Path) -> Result<InspectResult> {
     ))
 }
 
+/// Where the usable space of the disk's table ends. A GPT on a disk that was
+/// enlarged, or cloned to a larger one, still notes the old end: sfdisk takes
+/// the real one when the table is written, and moves the backup table there.
+fn table_end(noted: Option<u64>, disk_end: u64, table: TableType) -> u64 {
+    match noted {
+        // Under 1 MiB apart is how a table was made, not a disk that grew.
+        Some(noted) if table != TableType::Gpt || disk_end < noted + MIB => noted,
+        _ => disk_end,
+    }
+}
+
 /// The space a new GPT table leaves for partitions, aligned to 1 MiB.
 pub fn new_gpt_usable(size_bytes: u64, sector: u64) -> (u64, u64) {
     let table_sectors = GPT_ENTRIES_BYTES.div_ceil(sector) + 1;
@@ -554,9 +565,10 @@ fn gpt_attrs_from_flags(flags: &str) -> Option<String> {
 fn probe_free_bytes(filesystem: Option<&str>, device: &str) -> Option<u64> {
     let run = |program: &str, args: &[&str]| -> Option<String> {
         let output = Command::new(program).args(args).arg(device).output().ok()?;
-        output
-            .status
-            .success()
+        // `fsck.fat -n` ends with 1 when it would correct something (a
+        // filesystem not cleanly unmounted), and still prints the counts.
+        let dirty_fat = program == "fsck.fat" && output.status.code() == Some(1);
+        (output.status.success() || dirty_fat)
             .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     };
     match filesystem? {
