@@ -408,21 +408,20 @@ pub fn build_manual_plan(
         p.size = new_size;
     }
 
-    // Created partitions go into the free space left: sized ones first, in
-    // order, then those taking the rest of a gap.
+    // Created partitions go into the free space left: first those with a start
+    // (so that no other takes their place), then the others; of each, sized
+    // ones before those taking the rest of a gap, otherwise in layout order.
     let extents: Vec<(u64, u64)> = planned.iter().map(|p| (p.start, p.start + p.size)).collect();
     let mut gaps: Vec<FreeGap> = free_gaps(usable_start, usable_end, &extents);
-    let creates: Vec<&LayoutAction> = layout
+    let mut creates: Vec<&LayoutAction> = layout
         .actions
         .iter()
-        .filter(|a| matches!(a, LayoutAction::Create { size_mb: Some(_), .. }))
-        .chain(
-            layout
-                .actions
-                .iter()
-                .filter(|a| matches!(a, LayoutAction::Create { size_mb: None, .. })),
-        )
+        .filter(|a| matches!(a, LayoutAction::Create { .. }))
         .collect();
+    creates.sort_by_key(|a| match a {
+        LayoutAction::Create { start_mb, size_mb, .. } => (start_mb.is_none(), size_mb.is_none()),
+        _ => unreachable!("only creates are listed"),
+    });
     for action in creates {
         let LayoutAction::Create {
             size_mb,
@@ -1013,13 +1012,15 @@ fn sfdisk_script(inventory: &InspectResult, new_table: bool, planned: &[Planned]
     script
 }
 
-/// sfdisk's escaping inside quoted values.
+/// sfdisk's escaping inside quoted values: a control character (a line break
+/// would end the line) is written as `\xNN`, as sfdisk's own dump does.
 fn escape(value: &str) -> String {
     value
         .chars()
         .map(|c| match c {
             '"' => "\\x22".to_string(),
             '\\' => "\\x5c".to_string(),
+            c if c.is_ascii_control() => format!("\\x{:02x}", c as u8),
             c => c.to_string(),
         })
         .collect()

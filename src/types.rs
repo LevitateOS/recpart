@@ -249,6 +249,8 @@ pub struct ApplyOptions {
     pub skip_disk_checks: bool,
     pub confirm_token: Option<String>,
     pub mount_root: PathBuf,
+    /// The result is printed as JSON, so nothing else goes to the terminal.
+    pub json: bool,
 }
 
 #[cfg_attr(feature = "contracts", derive(schemars::JsonSchema, ts_rs::TS))]
@@ -329,6 +331,9 @@ pub struct ApplyResult {
     pub handoff: HandoffPayload,
     /// In a dry run, the reasons a real apply would refuse this disk; empty when it would proceed.
     pub warnings: Vec<String>,
+    /// Advice about the passphrase file, in dry and real runs; apply does not refuse for it.
+    #[serde(default)]
+    pub advice: Vec<String>,
     /// The plan's per-partition summary (as in the plan).
     #[serde(default)]
     pub summary: Vec<PartitionChange>,

@@ -51,6 +51,8 @@ pub enum ErrorCode {
     /// The passphrase is empty, too short, or its file is unreadable or
     /// holds more than one line.
     InvalidPassphrase = 28,
+    /// The command line is wrong: an unknown or missing option or value.
+    InvalidArguments = 29,
 }
 
 impl ErrorCode {
@@ -80,6 +82,7 @@ impl ErrorCode {
         ErrorCode::SwapFailed,
         ErrorCode::InvalidExpectedPlan,
         ErrorCode::InvalidPassphrase,
+        ErrorCode::InvalidArguments,
     ];
 
     pub fn exit_status(self) -> u8 {

@@ -55,9 +55,11 @@ impl Phase {
     }
 }
 
-/// Exit statuses that mean success: 0, and for e2fsck also 1 (errors corrected).
+/// Exit statuses that mean success: 0; for e2fsck also 1 (errors corrected),
+/// and for udevadm settle 1 (its wait ran out; VerifyPartitions then decides).
 const OK: &[i32] = &[0];
 const E2FSCK_OK: &[i32] = &[0, 1];
+const SETTLE_OK: &[i32] = &[0, 1];
 
 #[derive(Debug, Clone)]
 enum ExecutionAction {
@@ -120,7 +122,6 @@ pub fn execute_plan(
     } else if opts.dry_run {
         warnings.extend(disk_checks.iter().filter_map(|check| check().err()).map(|e| e.to_string()));
         if plan.encryption.is_some() {
-            warnings.extend(passphrase_file_warnings(encrypt));
             // Fail fast on an unusable passphrase file, even in a dry run.
             let _ = passphrase_for_dry_run(encrypt)?;
         }
@@ -137,10 +138,18 @@ pub fn execute_plan(
     } else {
         secrets_for_apply(plan, encrypt)?
     };
-    if let Some(secrets) = &secrets {
-        for warning in &secrets.warnings {
-            eprintln!("recpart: {warning}");
+    let advice = match &plan.encryption {
+        Some(_) if !opts.skip_disk_checks => passphrase_file_advice(encrypt),
+        _ => Vec::new(),
+    };
+    if !opts.json {
+        for line in &advice {
+            eprintln!("recpart: {line}");
         }
+    }
+    // A signal is from here on noted, and stops apply before its next step.
+    if !opts.dry_run {
+        passphrase::note_ending_signals();
     }
 
     let mounted: Vec<MountMapping> = actions
@@ -161,8 +170,8 @@ pub fn execute_plan(
         })
         .collect();
     let handoff = build_handoff(plan, mounted, swaps).inspect_err(|_| {
-        passphrase::remove_secrets();
-        passphrase::remove_disk_key();
+        passphrase::remove_secrets(&plan.disk.path);
+        passphrase::remove_disk_key(&plan.disk.path);
     })?;
 
     let steps = if opts.dry_run {
@@ -177,8 +186,8 @@ pub fn execute_plan(
                 Ok(record) => record,
                 Err(err) => {
                     let err = rollback(err, &activated);
-                    passphrase::remove_secrets();
-                    passphrase::remove_disk_key();
+                    passphrase::remove_secrets(&plan.disk.path);
+                    passphrase::remove_disk_key(&plan.disk.path);
                     return Err(err);
                 }
             };
@@ -196,8 +205,8 @@ pub fn execute_plan(
                         Ok(record) => record,
                         Err(err) => {
                             let err = rollback(err, &activated);
-                            passphrase::remove_secrets();
-                            passphrase::remove_disk_key();
+                            passphrase::remove_secrets(&plan.disk.path);
+                            passphrase::remove_disk_key(&plan.disk.path);
                             return Err(err);
                         }
                     };
@@ -266,8 +275,8 @@ pub fn execute_plan(
             activated.extend(shared_activated.into_inner().unwrap_or_else(|e| e.into_inner()));
             if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 let err = rollback(err, &activated);
-                passphrase::remove_secrets();
-                passphrase::remove_disk_key();
+                passphrase::remove_secrets(&plan.disk.path);
+                passphrase::remove_disk_key(&plan.disk.path);
                 return Err(err);
             }
             for slot in group_records {
@@ -281,8 +290,8 @@ pub fn execute_plan(
                 Ok(record) => record,
                 Err(err) => {
                     let err = rollback(err, &activated);
-                    passphrase::remove_secrets();
-                    passphrase::remove_disk_key();
+                    passphrase::remove_secrets(&plan.disk.path);
+                    passphrase::remove_disk_key(&plan.disk.path);
                     return Err(err);
                 }
             };
@@ -294,14 +303,14 @@ pub fn execute_plan(
     // The mounts stay: the installed system is left mounted for recsetup.
     // The passphrase and recovery copies always go; the disk key stays for
     // `recab init --disk-key` (a reboot of the live system removes it).
-    passphrase::remove_secrets();
+    passphrase::remove_secrets(&plan.disk.path);
 
     let handoff = handoff_with_encryption(plan, handoff)?;
     let encryption = match (&secrets, &plan.encryption) {
         (Some(secrets), Some(_)) if !opts.dry_run => Some(ApplyEncryption {
             recovery_key: String::from_utf8_lossy(&secrets.recovery).into_owned(),
             key_file: (plan.mode == crate::types::InstallMode::Ab)
-                .then(passphrase::disk_key_path),
+                .then(|| passphrase::disk_key_path(&plan.disk.path)),
             devices: encrypted_devices(plan),
         }),
         _ => None,
@@ -319,6 +328,7 @@ pub fn execute_plan(
         formatted_devices: formatted_devices(plan),
         handoff,
         warnings,
+        advice,
         summary: plan.summary.clone(),
         disk_checks_skipped: opts.dry_run && opts.skip_disk_checks,
         encryption,
@@ -329,7 +339,6 @@ pub fn execute_plan(
 /// file, or asked twice), the recovery key, and on A/B the disk key, written
 /// to `/run/recpart` for cryptsetup's `--key-file`.
 struct Secrets {
-    warnings: Vec<String>,
     recovery: Vec<u8>,
 }
 
@@ -353,21 +362,17 @@ fn secrets_for_apply(
             passphrase
         }
     };
-    let warnings = encrypt
-        .passphrase_file
-        .as_deref()
-        .map(passphrase::file_warnings)
-        .unwrap_or_default();
     let recovery = passphrase::new_recovery_key()?;
     let disk_key = (plan.mode == crate::types::InstallMode::Ab)
         .then(|| passphrase::random_bytes(passphrase::DISK_KEY_LEN))
         .transpose()?;
-    passphrase::write_run_files(&passphrase, &recovery, disk_key.as_deref())?;
-    Ok(Some(Secrets { warnings, recovery }))
+    passphrase::write_run_files(&plan.disk.path, &passphrase, &recovery, disk_key.as_deref())?;
+    Ok(Some(Secrets { recovery }))
 }
 
-/// The passphrase file's warnings, for a dry run that names one.
-fn passphrase_file_warnings(encrypt: &crate::cli::EncryptArgs) -> Vec<String> {
+/// Advice about where the passphrase file lies and who can read it; apply
+/// does not refuse for it.
+fn passphrase_file_advice(encrypt: &crate::cli::EncryptArgs) -> Vec<String> {
     encrypt
         .passphrase_file
         .as_deref()
@@ -413,7 +418,7 @@ fn handoff_with_encryption(
     if plan.encryption.is_some() {
         handoff.devices = encrypted_devices(plan);
         handoff.key_file = (plan.mode == crate::types::InstallMode::Ab)
-            .then(passphrase::disk_key_path);
+            .then(|| passphrase::disk_key_path(&plan.disk.path));
     }
     Ok(handoff)
 }
@@ -514,15 +519,19 @@ fn format_command(change: &PartitionChange) -> Option<ExecutionAction> {
 /// The LUKS2 sequence for an encrypted created or formatted partition, after
 /// `VerifyPartitions`: format it, add the recovery key and (on A/B) the disk
 /// key, open it, and make the filesystem inside the open mapping.
-fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Vec<ExecutionAction> {
+fn luks_actions(
+    change: &PartitionChange,
+    mode: crate::types::InstallMode,
+    disk: &Path,
+) -> Vec<ExecutionAction> {
     let Some(uuid) = change.part_uuid.as_deref() else {
         return Vec::new();
     };
     let mapper = mapper_name(uuid);
     let device = change.device.as_str();
     let label = change.role.and_then(Role::luks_label).unwrap_or("LUKS");
-    let key_file = passphrase::passphrase_path();
-    let recovery = passphrase::recovery_path();
+    let key_file = passphrase::passphrase_path(disk);
+    let recovery = passphrase::recovery_path(disk);
     let mut actions = vec![run(
         Phase::Format,
         "cryptsetup",
@@ -560,7 +569,7 @@ fn luks_actions(change: &PartitionChange, mode: crate::types::InstallMode) -> Ve
         // when adding slot 1 (recovery) and opening the container: identical
         // on-disk slots (0=passphrase, 1=recovery, 2=disk.key) while skipping
         // two redundant Argon2id unlocks per partition.
-        let disk_key = passphrase::disk_key_path();
+        let disk_key = passphrase::disk_key_path(disk);
         actions.push(run(
             Phase::Format,
             "cryptsetup",
@@ -805,17 +814,25 @@ fn build_apply_actions_grouped(plan: &PartitionPlan, mount_root: &Path) -> Struc
     }
     pre.extend(resized(false));
     let mut sfdisk = if plan.wipes_disk {
-        run(Phase::Partition, "sfdisk", &[&disk])
+        run(Phase::Partition, "sfdisk", &["--lock=yes", &disk])
     } else {
         // Editing a table: keep every signature on the disk and its partitions.
-        run(Phase::Partition, "sfdisk", &["--wipe", "never", "--wipe-partitions", "never", &disk])
+        run(
+            Phase::Partition,
+            "sfdisk",
+            &["--lock=yes", "--wipe", "never", "--wipe-partitions", "never", &disk],
+        )
     };
     if let ExecutionAction::Run { stdin, .. } = &mut sfdisk {
         *stdin = Some(plan.sfdisk_script.clone());
     }
     pre.push(sfdisk);
     // Let udev finish with the new partitions; VerifyPartitions then waits for the nodes.
-    pre.push(run(Phase::Partition, "udevadm", &["settle", "--timeout=10"]));
+    let mut settle = run(Phase::Partition, "udevadm", &["settle", "--timeout=10"]);
+    if let ExecutionAction::Run { ok, .. } = &mut settle {
+        *ok = SETTLE_OK;
+    }
+    pre.push(settle);
     pre.push(ExecutionAction::VerifyPartitions);
     pre.extend(resized(true));
 
@@ -834,7 +851,7 @@ fn build_apply_actions_grouped(plan: &PartitionPlan, mount_root: &Path) -> Struc
         .iter()
         .filter(|c| matches!(c.change, ChangeKind::Created | ChangeKind::Formatted) && c.encrypted)
     {
-        let group = luks_actions(change, plan.mode);
+        let group = luks_actions(change, plan.mode, &plan.disk.path);
         if !group.is_empty() {
             format_groups.push(group);
         }
@@ -960,6 +977,15 @@ fn run_action(
             ),
         )
     };
+    if let Some(signal) = passphrase::interrupted() {
+        return Err(RecpartError::new(
+            action.phase().error_code(),
+            "exec",
+            "apply runs to its end",
+            format!("signal {signal} arrived; apply stopped before its next step"),
+            "Run apply again.",
+        ));
+    }
     let mut record = action.record(false);
     match action {
         ExecutionAction::VerifyPartitions => {

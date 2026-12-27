@@ -80,7 +80,11 @@ impl LsblkDisk {
             removable: self.rm.is_set(),
             model: known(self.model),
             vendor: known(self.vendor),
-            serial: known(self.serial),
+            // An lsblk built without libudev (AcornOS) has no serial for SATA
+            // and USB disks; udev itself knows it.
+            serial: known(
+                self.serial.filter(|v| !v.trim().is_empty()).or_else(|| udev_serial(&self.path)),
+            ),
             transport: known(self.tran),
             install_medium,
             target: DiskTarget {
@@ -91,6 +95,21 @@ impl LsblkDisk {
             },
         }
     }
+}
+
+/// The serial udev recorded for `disk`, as lsblk would take it from udev.
+fn udev_serial(disk: &Path) -> Option<String> {
+    let output = Command::new("udevadm")
+        .args(["info", "--query=property"])
+        .arg(format!("--name={}", disk.display()))
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let properties = String::from_utf8_lossy(&output.stdout);
+    ["ID_SERIAL_SHORT=", "ID_SERIAL="]
+        .iter()
+        .find_map(|key| properties.lines().find_map(|line| line.strip_prefix(key)))
+        .map(str::to_string)
 }
 
 /// Run lsblk and return its stdout; `what` names the query in errors.
@@ -448,10 +467,6 @@ pub(crate) fn query_disk(path: &Path) -> Result<DiskInventory> {
 /// A logical sector size recpart can plan with.
 pub(crate) fn valid_sector_bytes(bytes: u32) -> bool {
     bytes >= 512 && bytes.is_power_of_two()
-}
-
-pub fn query_disk_target(path: &Path) -> Result<DiskTarget> {
-    Ok(query_disk(path)?.target)
 }
 
 /// Whole disks that can be installed to. Loop devices (the live system's own

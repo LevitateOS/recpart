@@ -227,9 +227,9 @@ fn run_inspect(args: InspectArgs, json: bool) -> Result<()> {
             mib(part.start_bytes),
             mib(part.size_bytes),
             part.filesystem.as_deref().unwrap_or("-"),
-            part.fs_label.as_deref().or(part.label.as_deref()).unwrap_or("-"),
+            printable(part.fs_label.as_deref().or(part.label.as_deref()).unwrap_or("-")),
             part.used_bytes.map(|u| format!("{} MiB", u.div_ceil(MIB))).unwrap_or("?".into()),
-            part.mountpoints.join(",")
+            printable(&part.mountpoints.join(","))
         );
     }
     for gap in &inventory.free {
@@ -243,6 +243,14 @@ fn run_inspect(args: InspectArgs, json: bool) -> Result<()> {
         println!("  on the whole disk: {}", describe_signatures(&inventory.signatures));
     }
     Ok(())
+}
+
+/// `text` from the disk (a name, a label, a mount path) with its control
+/// characters escaped, so it stays on its line of the listing.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() })
+        .collect()
 }
 
 fn describe_signatures(signatures: &[DiskSignature]) -> String {
@@ -517,7 +525,7 @@ fn check_expected_plan(plan: &PartitionPlan, expected: &serde_json::Value, path:
     let remediation = if ARGUMENT_FIELDS.contains(&field) {
         "Pass apply the --mode, sizes, --layout and --encrypt the confirmed plan was made with, or confirm a new plan."
     } else {
-        "The disk changed since this plan was made: inspect it again and confirm a new plan."
+        "The disk changed since this plan was made, or the plan was made without root, which sees less of some disks: inspect it again as root and confirm a new plan."
     };
     Err(RecpartError::new(
         ErrorCode::DiskChanged,
@@ -556,6 +564,7 @@ fn run_apply(args: ApplyArgs, json: bool) -> Result<()> {
             skip_disk_checks: args.plan.inventory.is_some(),
             confirm_token: args.confirm,
             mount_root: args.mount_root,
+            json,
         },
         &args.plan.encrypt,
     )?;

@@ -2,27 +2,23 @@
 //!
 //! The passphrase never appears on a command line or in JSON: it comes from
 //! the terminal (asked twice, without echo) or from `--passphrase-file` (its
-//! first line). recpart copies it into its own `/run/recpart/passphrase`
+//! first line). recpart copies it into its own `/run/recpart/passphrase-<disk>`
 //! (0600) and never deletes the caller's file. The recovery key and the disk
 //! key are made fresh for every install; only the disk key survives apply
-//! (for `recab init --disk-key`). While apply runs, SIGINT, SIGTERM and
-//! SIGHUP delete the key files before the process ends.
+//! (for `recab init --disk-key`). The files are named for the target disk, so
+//! installs to two disks keep their own. While apply runs, SIGINT, SIGTERM and
+//! SIGHUP stop it before its next step: it unmounts and closes what it made
+//! and deletes the key files.
 
 use crate::error::{ErrorCode, RecpartError, Result};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// recpart's own run directory, on the live system's tmpfs.
 pub const RUN_DIR: &str = "/run/recpart";
-/// The passphrase, copied from the terminal or the caller's file.
-pub const PASSPHRASE_NAME: &str = "passphrase";
-/// The recovery key, shown once and stored nowhere else.
-pub const RECOVERY_NAME: &str = "recovery";
-/// The disk key (A/B only), kept for `recab init --disk-key`.
-pub const DISK_KEY_NAME: &str = "disk.key";
-
 /// A passphrase is at least this many bytes; shorter needs
 /// `--short-passphrase`.
 pub const MIN_PASSPHRASE_LEN: usize = 8;
@@ -221,9 +217,16 @@ fn read_secret(prompt: &str) -> Result<Vec<u8>> {
         let saved = term;
         term.c_lflag &= !(libc::ECHO | libc::ECHONL);
         libc::tcsetattr(fd, libc::TCSANOW, &term);
+        // A signal that ends recpart must not leave the terminal without
+        // echo: it interrupts the read, and is raised again once echo is back.
+        on_ending_signals(note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t, 0);
         let result = read_line(&mut tty, &mut secret);
         libc::tcsetattr(fd, libc::TCSANOW, &saved);
         writeln!(tty).ok();
+        on_ending_signals(libc::SIG_DFL, 0);
+        if let Some(signal) = interrupted() {
+            libc::raise(signal);
+        }
         result?;
     }
     while secret.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
@@ -286,49 +289,70 @@ pub fn show_recovery_key(key: &[u8]) -> String {
         .join(" ")
 }
 
-/// Delete the run's key files, then end as the signal does.
-extern "C" fn delete_and_end(signal: libc::c_int) {
-    let files = [
-        c"/run/recpart/passphrase",
-        c"/run/recpart/recovery",
-        c"/run/recpart/disk.key",
-    ];
-    // SAFETY: unlink, signal and raise are async-signal-safe, and the paths are
-    // constants.
-    unsafe {
-        for file in files {
-            libc::unlink(file.as_ptr());
-        }
-        libc::signal(signal, libc::SIG_DFL);
-        libc::raise(signal);
-    }
+/// The signal that asked recpart to end, or 0.
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_signal(signal: libc::c_int) {
+    SIGNAL.store(signal, Ordering::SeqCst);
+}
+
+/// The signal apply was asked to end with, if one arrived.
+pub fn interrupted() -> Option<i32> {
+    Some(SIGNAL.load(Ordering::SeqCst)).filter(|signal| *signal != 0)
 }
 
 /// Set what SIGINT, SIGTERM and SIGHUP do; one that is ignored stays ignored.
-fn on_ending_signals(handler: libc::sighandler_t) {
+fn on_ending_signals(handler: libc::sighandler_t, flags: libc::c_int) {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: `handler` is SIG_DFL or `delete_and_end`.
+        // SAFETY: `handler` is SIG_DFL or `note_signal`, which only stores an
+        // atomic; both structures are fully set before the kernel reads them.
         unsafe {
-            if libc::signal(signal, handler) == libc::SIG_IGN {
-                libc::signal(signal, libc::SIG_IGN);
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut old);
+            if old.sa_sigaction == libc::SIG_IGN {
+                continue;
             }
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = handler;
+            new.sa_flags = flags;
+            libc::sigemptyset(&mut new.sa_mask);
+            libc::sigaction(signal, &new, std::ptr::null_mut());
         }
     }
 }
 
-/// Make `/run/recpart` (0700) and write the run's own key files (0600):
+/// From here on SIGINT, SIGTERM and SIGHUP are only noted ([`interrupted`]),
+/// so apply can undo what it made before it ends.
+pub fn note_ending_signals() {
+    on_ending_signals(
+        note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        libc::SA_RESTART,
+    );
+}
+
+/// Make `/run/recpart` (0700) and write the run's own key files for `disk` (0600):
 /// the passphrase, the recovery key and, on A/B, the disk key. When one fails,
 /// the files already written are deleted again.
-pub fn write_run_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8]>) -> Result<()> {
-    let written = write_files(passphrase, recovery, disk_key);
+pub fn write_run_files(
+    disk: &Path,
+    passphrase: &[u8],
+    recovery: &[u8],
+    disk_key: Option<&[u8]>,
+) -> Result<()> {
+    let written = write_files(disk, passphrase, recovery, disk_key);
     if written.is_err() {
-        remove_secrets();
-        remove_disk_key();
+        remove_secrets(disk);
+        remove_disk_key(disk);
     }
     written
 }
 
-fn write_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8]>) -> Result<()> {
+fn write_files(
+    disk: &Path,
+    passphrase: &[u8],
+    recovery: &[u8],
+    disk_key: Option<&[u8]>,
+) -> Result<()> {
     fs::create_dir_all(RUN_DIR).map_err(|err| {
         RecpartError::new(
             ErrorCode::Internal,
@@ -347,17 +371,17 @@ fn write_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8]>) -> R
             "Run apply as root on the live system.",
         )
     })?;
-    on_ending_signals(delete_and_end as extern "C" fn(libc::c_int) as libc::sighandler_t);
-    let write = |name: &str, bytes: &[u8]| -> Result<()> {
-        let path = Path::new(RUN_DIR).join(name);
+    note_ending_signals();
+    let write = |path: String, bytes: &[u8]| -> Result<()> {
+        let path = Path::new(&path);
         // A new file, closed to others from the start; one an earlier run left
         // goes first.
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)
+            .open(path)
             .and_then(|mut file| file.write_all(bytes))
             .map_err(|err| {
                 RecpartError::new(
@@ -369,42 +393,47 @@ fn write_files(passphrase: &[u8], recovery: &[u8], disk_key: Option<&[u8]>) -> R
                 )
             })
     };
-    write(PASSPHRASE_NAME, passphrase)?;
-    write(RECOVERY_NAME, recovery)?;
+    write(passphrase_path(disk), passphrase)?;
+    write(recovery_path(disk), recovery)?;
     if let Some(key) = disk_key {
-        write(DISK_KEY_NAME, key)?;
+        write(disk_key_path(disk), key)?;
     }
     Ok(())
 }
 
 /// Delete the run's passphrase and recovery key copies (success or failure).
 /// The disk key stays, for `recab init --disk-key`; a reboot removes it.
-pub fn remove_secrets() {
-    for name in [PASSPHRASE_NAME, RECOVERY_NAME] {
-        let _ = fs::remove_file(Path::new(RUN_DIR).join(name));
+pub fn remove_secrets(disk: &Path) {
+    for path in [passphrase_path(disk), recovery_path(disk)] {
+        let _ = fs::remove_file(path);
     }
-    // After this the disk key stays for `recab init`, also through a signal.
-    on_ending_signals(libc::SIG_DFL);
+    // Nothing is left to undo: the signals end recpart again.
+    on_ending_signals(libc::SIG_DFL, 0);
 }
 
 /// Delete the disk key too, for a failure before apply hands it off.
-pub fn remove_disk_key() {
-    let _ = fs::remove_file(Path::new(RUN_DIR).join(DISK_KEY_NAME));
+pub fn remove_disk_key(disk: &Path) {
+    let _ = fs::remove_file(disk_key_path(disk));
+}
+
+/// The target disk's kernel name (`sda`), which its key files carry.
+fn disk_name(disk: &Path) -> String {
+    disk.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// The run's passphrase file, for cryptsetup's `--key-file`.
-pub fn passphrase_path() -> String {
-    format!("{RUN_DIR}/{PASSPHRASE_NAME}")
+pub fn passphrase_path(disk: &Path) -> String {
+    format!("{RUN_DIR}/passphrase-{}", disk_name(disk))
 }
 
 /// The run's recovery key file, for cryptsetup's `luksAddKey`.
-pub fn recovery_path() -> String {
-    format!("{RUN_DIR}/{RECOVERY_NAME}")
+pub fn recovery_path(disk: &Path) -> String {
+    format!("{RUN_DIR}/recovery-{}", disk_name(disk))
 }
 
 /// The disk key file apply keeps (A/B only).
-pub fn disk_key_path() -> String {
-    format!("{RUN_DIR}/{DISK_KEY_NAME}")
+pub fn disk_key_path(disk: &Path) -> String {
+    format!("{RUN_DIR}/disk-{}.key", disk_name(disk))
 }
 
 /// A fresh GPT partition GUID, lower-case (version 4).

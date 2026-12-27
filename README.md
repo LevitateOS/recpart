@@ -107,7 +107,8 @@ the disk, with `offset_bytes` 0. The table's own signatures (`gpt`, `PMBR`,
 ```
 
   Actions: `keep`, `delete`, `create` (`size_mb`, or the rest of a gap
-  without it; `start_mb` picks the gap), `resize` (with its filesystem,
+  without it; `start_mb` picks the gap, and partitions with one are placed
+  before the others), `resize` (with its filesystem,
   keeping the start; without `size_mb` it grows into the gap after it) and
   `format` (`filesystem` `ext4`, `vfat` or `swap`, and `label`). `role` says
   what the installed system uses a partition for: `efi` (/boot), `root`,
@@ -164,9 +165,13 @@ manual layout with `--encrypt` refuses a `swap` partition (keep swap in a
 partition (the initramfs opens only the root, `/var` and the other root) and,
 in mutable mode, a `state` partition (only the root is encrypted there, so
 `/var` stays on it). Without `--encrypt` the install is plain, exactly as before.
-`apply` keeps its own copies of the key files in `/run/recpart`, readable by root alone, and
-deletes them when it ends, also through SIGINT, SIGTERM or SIGHUP; only the disk key of a
-finished A/B install stays.
+`apply` keeps its own copies of the key files in `/run/recpart`, readable by root alone and
+named for the target disk, and deletes them when it ends; only the disk key of a finished
+A/B install stays. A passphrase file that others can read, or that lies on a disk, is
+reported in the result's `advice`; apply does not refuse for it.
+
+SIGINT, SIGTERM and SIGHUP stop a real `apply` before its next step: it unmounts and closes
+what it made, deletes the key files and ends with that step's error code.
 
 `apply` plans again from the disk as it is now. `--expect <file>` ties it to
 the plan the user confirmed: the file is what `plan --json` printed for the
@@ -192,7 +197,7 @@ USB stick plugged in, `/dev/sdb` now another disk) is what gets erased.
 
 ## Error Codes
 
-Every failure reports an `E0NN` code (also the exit status and the JSON `code`) and a remediation. The codes are defined once, in [`src/error.rs`](src/error.rs); E014 to E026 cover the explicit layout, resizes and swap; E023 also covers `apply --expect` finding a different plan, E027 is an unreadable `--expect` file, and E028 a passphrase that is empty, cannot be typed at the boot prompt, is too short or cannot be read.
+Every failure reports an `E0NN` code (also the exit status and the JSON `code`) and a remediation. The codes are defined once, in [`src/error.rs`](src/error.rs); E014 to E026 cover the explicit layout, resizes and swap; E023 also covers `apply --expect` finding a different plan, E027 is an unreadable `--expect` file, E028 a passphrase that is empty, cannot be typed at the boot prompt, is too short or cannot be read, and E029 a wrong command line.
 
 ## License
 

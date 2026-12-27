@@ -74,15 +74,6 @@ impl Role {
             (_, Filesystem::Ext4) => LINUX_TYPE,
         }
     }
-
-    /// The A/B slot role (`A` or `B`).
-    pub fn slot(slot: char) -> Option<Role> {
-        match slot.to_ascii_uppercase() {
-            'A' => Some(Role::RootA),
-            'B' => Some(Role::RootB),
-            _ => None,
-        }
-    }
 }
 
 /// The partitions a mode's template creates, in order.

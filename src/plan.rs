@@ -218,11 +218,6 @@ pub fn sfdisk_script_for(partitions: &[PartitionTemplate], summary: &[PartitionC
     script
 }
 
-/// Backwards-compatible script builder without pinned GUIDs (plain installs).
-pub fn build_sfdisk_script(partitions: &[PartitionTemplate]) -> String {
-    sfdisk_script_for(partitions, &[])
-}
-
 pub fn partition_device(disk: &Path, index: u32) -> String {
     let base = disk.to_string_lossy();
     let needs_p = base

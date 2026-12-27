@@ -576,6 +576,14 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "advice": {
+      "default": [],
+      "description": "Advice about the passphrase file, in dry and real runs; apply does not refuse for it.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "disk": {
       "$ref": "#/$defs/DiskTarget"
     },
