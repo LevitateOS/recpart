@@ -139,7 +139,7 @@ pub fn file_warnings(path: &Path) -> Vec<String> {
 /// Whether `path` is on a tmpfs or ramfs filesystem.
 fn on_memory_fs(path: &Path) -> bool {
     const TMPFS_MAGIC: u64 = 0x0102_1994;
-    const RAMFS_MAGIC: u64 = 0x8584_43d1;
+    const RAMFS_MAGIC: u64 = 0x8584_58f6;
     use std::ffi::CString;
     let cpath = match CString::new(path.as_os_str().as_encoded_bytes()) {
         Ok(cpath) => cpath,
