@@ -27,6 +27,17 @@ const MIN_ALIGNMENT: u64 = 4096;
 /// GPT holds 128 partition entries.
 const MAX_PARTITIONS: u32 = 128;
 
+fn checked_mib(mb: u64, what: &str) -> Result<u64> {
+    mb.checked_mul(MIB).ok_or_else(|| {
+        refuse(
+            ErrorCode::InvalidLayout,
+            format!("{what} fits in 64-bit byte count"),
+            format!("{mb} MiB overflows u64 bytes"),
+            "Use a smaller size in MiB.",
+        )
+    })
+}
+
 fn refuse(
     code: ErrorCode,
     expectation: impl Into<String>,
@@ -360,17 +371,18 @@ pub fn build_manual_plan(
                     "Give a positive size, or delete the partition.",
                 ))
             }
-            Some(mb) => mb * MIB,
+            Some(mb) => checked_mib(*mb, &format!("resize size of {}", p.what()))?,
             None => align_down(limit, MIB).saturating_sub(p.start).max(p.size),
         };
-        if p.start + new_size > limit {
+        let new_end = p.start.checked_add(new_size);
+        if new_end.is_none_or(|end| end > limit) {
             return Err(refuse(
                 ErrorCode::LayoutDoesNotFit,
                 format!("{} grows only into the free space after it", p.what()),
                 format!(
                     "{} MiB asked, {} MiB available",
                     new_size / MIB,
-                    (limit - p.start) / MIB
+                    limit.saturating_sub(p.start) / MIB
                 ),
                 "Grow it less, or delete the partition after it first.",
             ));
@@ -411,7 +423,10 @@ pub fn build_manual_plan(
     // Created partitions go into the free space left: first those with a start
     // (so that no other takes their place), then the others; of each, sized
     // ones before those taking the rest of a gap, otherwise in layout order.
-    let extents: Vec<(u64, u64)> = planned.iter().map(|p| (p.start, p.start + p.size)).collect();
+    let extents: Vec<(u64, u64)> = planned
+        .iter()
+        .map(|p| (p.start, p.start.saturating_add(p.size)))
+        .collect();
     let mut gaps: Vec<FreeGap> = free_gaps(usable_start, usable_end, &extents);
     let mut creates: Vec<&LayoutAction> = layout
         .actions
@@ -442,20 +457,30 @@ pub fn build_manual_plan(
                 "Give a positive size, or omit size_mb for the rest of the free space.",
             ));
         }
-        let size = size_mb.map(|mb| mb * MIB);
         let what = format!(
             "the new {} partition",
             role.map(Role::as_str).unwrap_or("unassigned")
         );
+        let size = size_mb
+            .map(|mb| checked_mib(mb, &format!("size_mb of {what}")))
+            .transpose()?;
         let placed = match start_mb {
             Some(start_mb) => {
-                let start = start_mb * MIB;
+                let start = checked_mib(*start_mb, &format!("start_mb of {what}"))?;
                 gaps.iter()
-                    .position(|g| g.start_bytes <= start && start < g.start_bytes + g.size_bytes)
+                    .position(|g| {
+                        g.start_bytes <= start
+                            && g.start_bytes
+                                .checked_add(g.size_bytes)
+                                .is_some_and(|end| start < end)
+                    })
                     .and_then(|i| {
-                        let end = gaps[i].start_bytes + gaps[i].size_bytes;
+                        let end = gaps[i].start_bytes.checked_add(gaps[i].size_bytes)?;
                         let size = size.unwrap_or(end - start);
-                        (start + size <= end).then_some((i, start, size))
+                        start
+                            .checked_add(size)
+                            .is_some_and(|part_end| part_end <= end)
+                            .then_some((i, start, size))
                     })
             }
             None => match size {
@@ -493,13 +518,15 @@ pub fn build_manual_plan(
             ));
         };
         let gap = gaps.remove(gap_index);
-        let gap_end = gap.start_bytes + gap.size_bytes;
+        let gap_end = gap.start_bytes.saturating_add(gap.size_bytes);
         let mut rest = Vec::new();
-        if start >= gap.start_bytes + MIB {
+        if gap.start_bytes.checked_add(MIB).is_some_and(|min_start| start >= min_start) {
             rest.push(FreeGap { start_bytes: gap.start_bytes, size_bytes: start - gap.start_bytes });
         }
-        if gap_end >= start + size + MIB {
-            rest.push(FreeGap { start_bytes: start + size, size_bytes: gap_end - start - size });
+        if let Some(part_end) = start.checked_add(size) {
+            if part_end.checked_add(MIB).is_some_and(|min_end| gap_end >= min_end) {
+                rest.push(FreeGap { start_bytes: part_end, size_bytes: gap_end - part_end });
+            }
         }
         for (offset, g) in rest.into_iter().enumerate() {
             gaps.insert(gap_index + offset, g);
@@ -950,7 +977,8 @@ fn plan_swap_file(
             "Give a partition role state for /var, or put the swap file on root (mutable).",
         ));
     };
-    if request.size_mb * MIB > host.size / 2 {
+    let swap_bytes = checked_mib(request.size_mb, "swap_file.size_mb")?;
+    if swap_bytes > host.size / 2 {
         return Err(refuse(
             ErrorCode::LayoutDoesNotFit,
             format!("the swap file takes at most half of its {} partition", role.as_str()),

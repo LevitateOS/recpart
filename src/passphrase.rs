@@ -13,9 +13,24 @@
 use crate::error::{ErrorCode, RecpartError, Result};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
+
+/// Volatile zeroization of secret byte buffers so the compiler cannot elide
+/// clearing passphrases, recovery keys, or LUKS disk keys from memory.
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to a single byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Cap on `--passphrase-file` reads (64 KiB) before checking `MAX_PASSPHRASE_LEN`.
+const MAX_PASSPHRASE_FILE_BYTES: u64 = 64 * 1024;
+/// Cap on `/dev/tty` passphrase reads.
+const MAX_TTY_LINE_LEN: usize = 4096;
 
 /// recpart's own run directory, on the live system's tmpfs.
 pub const RUN_DIR: &str = "/run/recpart";
@@ -90,7 +105,7 @@ pub fn validate(passphrase: &[u8], short_ok: bool) -> Result<()> {
 /// (an interactive prompt never delivers one), anything else inside is
 /// refused with the way forward.
 pub fn read_from_file(path: &Path) -> Result<Vec<u8>> {
-    let mut bytes = fs::read(path).map_err(|err| {
+    let file = fs::File::open(path).map_err(|err| {
         RecpartError::new(
             ErrorCode::InvalidPassphrase,
             "passphrase",
@@ -99,10 +114,32 @@ pub fn read_from_file(path: &Path) -> Result<Vec<u8>> {
             "Pass a readable file with --passphrase-file, or leave it out to be asked on the terminal.",
         )
     })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PASSPHRASE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            zeroize_bytes(&mut bytes);
+            RecpartError::new(
+                ErrorCode::InvalidPassphrase,
+                "passphrase",
+                format!("'{}' is readable", path.display()),
+                err.to_string(),
+                "Pass a readable file with --passphrase-file, or leave it out to be asked on the terminal.",
+            )
+        })?;
+    if bytes.len() as u64 > MAX_PASSPHRASE_FILE_BYTES {
+        zeroize_bytes(&mut bytes);
+        return Err(refuse(
+            format!("the passphrase file is at most {MAX_PASSPHRASE_FILE_BYTES} bytes"),
+            format!("'{}' exceeds 64 KiB", path.display()),
+            "Pass a small file containing only the passphrase on one line.",
+        ));
+    }
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
     if bytes.iter().any(|b| *b == b'\n' || *b == 0) {
+        zeroize_bytes(&mut bytes);
         return Err(refuse(
             "the passphrase file holds the passphrase on one line".to_string(),
             format!(
@@ -163,16 +200,26 @@ pub fn prompt() -> Result<Vec<u8>> {
             "Run apply on a terminal and type the passphrase twice, or pass --passphrase-file.",
         ));
     }
-    let first = read_secret("Passphrase for the encrypted disk: ")?;
+    let mut first = read_secret("Passphrase for the encrypted disk: ")?;
     if first.is_empty() {
+        zeroize_bytes(&mut first);
         return Err(refuse(
             "the passphrase is not empty".to_string(),
             "nothing was typed".to_string(),
             "Type a passphrase, or leave out --encrypt for a plain install.",
         ));
     }
-    let second = read_secret("Type it again: ")?;
-    if first != second {
+    let mut second = match read_secret("Type it again: ") {
+        Ok(s) => s,
+        Err(err) => {
+            zeroize_bytes(&mut first);
+            return Err(err);
+        }
+    };
+    let matches = first == second;
+    zeroize_bytes(&mut second);
+    if !matches {
+        zeroize_bytes(&mut first);
         return Err(refuse(
             "the two passphrases match".to_string(),
             "they differ".to_string(),
@@ -217,6 +264,8 @@ fn read_secret(prompt: &str) -> Result<Vec<u8>> {
         let saved = term;
         term.c_lflag &= !(libc::ECHO | libc::ECHONL);
         libc::tcsetattr(fd, libc::TCSANOW, &term);
+        // Reset signal flag before reading so a stale signal cannot fire.
+        SIGNAL.store(0, Ordering::SeqCst);
         // A signal that ends recpart must not leave the terminal without
         // echo: it interrupts the read, and is raised again once echo is back.
         on_ending_signals(note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t, 0);
@@ -225,9 +274,14 @@ fn read_secret(prompt: &str) -> Result<Vec<u8>> {
         writeln!(tty).ok();
         on_ending_signals(libc::SIG_DFL, 0);
         if let Some(signal) = interrupted() {
+            SIGNAL.store(0, Ordering::SeqCst);
+            zeroize_bytes(&mut secret);
             libc::raise(signal);
         }
-        result?;
+        if let Err(err) = result {
+            zeroize_bytes(&mut secret);
+            return Err(err);
+        }
     }
     while secret.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
         secret.pop();
@@ -244,9 +298,18 @@ fn read_line(tty: &mut fs::File, line: &mut Vec<u8>) -> Result<()> {
                 if byte[0] == b'\n' {
                     break;
                 }
+                if line.len() >= MAX_TTY_LINE_LEN {
+                    zeroize_bytes(&mut byte);
+                    return Err(refuse(
+                        "the terminal accepts the passphrase".to_string(),
+                        format!("passphrase exceeded {MAX_TTY_LINE_LEN} bytes"),
+                        "Run apply on a terminal, or pass --passphrase-file.",
+                    ));
+                }
                 line.push(byte[0]);
             }
             Err(err) => {
+                zeroize_bytes(&mut byte);
                 return Err(refuse(
                     "the terminal accepts the passphrase".to_string(),
                     err.to_string(),
@@ -255,6 +318,7 @@ fn read_line(tty: &mut fs::File, line: &mut Vec<u8>) -> Result<()> {
             }
         }
     }
+    zeroize_bytes(&mut byte);
     Ok(())
 }
 
@@ -277,8 +341,10 @@ pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
 
 /// A fresh recovery key: 64 modhex letters.
 pub fn new_recovery_key() -> Result<Vec<u8>> {
-    let bytes = random_bytes(RECOVERY_LEN)?;
-    Ok(bytes.iter().map(|b| MODHEX[(b % 16) as usize]).collect())
+    let mut bytes = random_bytes(RECOVERY_LEN)?;
+    let key = bytes.iter().map(|b| MODHEX[(b % 16) as usize]).collect();
+    zeroize_bytes(&mut bytes);
+    Ok(key)
 }
 
 /// The recovery key as shown: 8 groups of 8 letters.
@@ -347,30 +413,96 @@ pub fn write_run_files(
     written
 }
 
+fn ensure_run_dir() -> Result<()> {
+    let run_dir = Path::new(RUN_DIR);
+    match fs::DirBuilder::new().mode(0o700).create(run_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(RecpartError::new(
+                ErrorCode::Internal,
+                "passphrase",
+                format!("'{RUN_DIR}' can be made"),
+                err.to_string(),
+                "Run apply as root on the live system.",
+            ));
+        }
+    }
+    let meta = fs::symlink_metadata(run_dir).map_err(|err| {
+        RecpartError::new(
+            ErrorCode::Internal,
+            "passphrase",
+            format!("'{RUN_DIR}' is a root-owned directory"),
+            err.to_string(),
+            "Run apply as root on the live system.",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != 0 {
+        return Err(RecpartError::new(
+            ErrorCode::Internal,
+            "passphrase",
+            format!("'{RUN_DIR}' is a root-owned non-symlink directory"),
+            format!(
+                "'{RUN_DIR}' has type {:?} and uid {}",
+                meta.file_type(),
+                meta.uid()
+            ),
+            "Remove any non-root or symlink entry at /run/recpart and retry.",
+        ));
+    }
+    // Enforce 0700 on the already-verified directory via fd (no symlink follow).
+    let dir_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(run_dir)
+        .map_err(|err| {
+            RecpartError::new(
+                ErrorCode::Internal,
+                "passphrase",
+                format!("'{RUN_DIR}' keeps its 0700 mode"),
+                err.to_string(),
+                "Run apply as root on the live system.",
+            )
+        })?;
+    let fmeta = dir_file.metadata().map_err(|err| {
+        RecpartError::new(
+            ErrorCode::Internal,
+            "passphrase",
+            format!("'{RUN_DIR}' is a root-owned directory"),
+            err.to_string(),
+            "Run apply as root on the live system.",
+        )
+    })?;
+    if !fmeta.is_dir() || fmeta.uid() != 0 {
+        return Err(RecpartError::new(
+            ErrorCode::Internal,
+            "passphrase",
+            format!("'{RUN_DIR}' is a root-owned non-symlink directory"),
+            format!("'{RUN_DIR}' has uid {}", fmeta.uid()),
+            "Remove any non-root or symlink entry at /run/recpart and retry.",
+        ));
+    }
+    dir_file
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|err| {
+            RecpartError::new(
+                ErrorCode::Internal,
+                "passphrase",
+                format!("'{RUN_DIR}' keeps its 0700 mode"),
+                err.to_string(),
+                "Run apply as root on the live system.",
+            )
+        })?;
+    Ok(())
+}
+
 fn write_files(
     disk: &Path,
     passphrase: &[u8],
     recovery: &[u8],
     disk_key: Option<&[u8]>,
 ) -> Result<()> {
-    fs::create_dir_all(RUN_DIR).map_err(|err| {
-        RecpartError::new(
-            ErrorCode::Internal,
-            "passphrase",
-            format!("'{RUN_DIR}' can be made"),
-            err.to_string(),
-            "Run apply as root on the live system.",
-        )
-    })?;
-    fs::set_permissions(RUN_DIR, fs::Permissions::from_mode(0o700)).map_err(|err| {
-        RecpartError::new(
-            ErrorCode::Internal,
-            "passphrase",
-            format!("'{RUN_DIR}' keeps its 0700 mode"),
-            err.to_string(),
-            "Run apply as root on the live system.",
-        )
-    })?;
+    ensure_run_dir()?;
     note_ending_signals();
     let write = |path: String, bytes: &[u8]| -> Result<()> {
         let path = Path::new(&path);
@@ -380,6 +512,7 @@ fn write_files(
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .mode(0o600)
             .open(path)
             .and_then(|mut file| file.write_all(bytes))
@@ -396,6 +529,15 @@ fn write_files(
     write(passphrase_path(disk), passphrase)?;
     write(recovery_path(disk), recovery)?;
     if let Some(key) = disk_key {
+        if !on_memory_fs(Path::new(RUN_DIR)) {
+            return Err(RecpartError::new(
+                ErrorCode::Internal,
+                "passphrase",
+                format!("'{RUN_DIR}' is on tmpfs or ramfs before writing the disk key"),
+                format!("'{RUN_DIR}' is not on a memory filesystem"),
+                "Mount tmpfs on /run before running encrypted apply.",
+            ));
+        }
         write(disk_key_path(disk), key)?;
     }
     Ok(())

@@ -123,7 +123,7 @@ pub fn execute_plan(
         warnings.extend(disk_checks.iter().filter_map(|check| check().err()).map(|e| e.to_string()));
         if plan.encryption.is_some() {
             // Fail fast on an unusable passphrase file, even in a dry run.
-            let _ = passphrase_for_dry_run(encrypt)?;
+            passphrase_for_dry_run(encrypt)?;
         }
     } else {
         ensure_confirmation(opts.confirm_token.as_deref())?;
@@ -342,6 +342,12 @@ struct Secrets {
     recovery: Vec<u8>,
 }
 
+impl Drop for Secrets {
+    fn drop(&mut self) {
+        passphrase::zeroize_bytes(&mut self.recovery);
+    }
+}
+
 /// Read or ask for the passphrase, check it, and write the run's key files.
 fn secrets_for_apply(
     plan: &PartitionPlan,
@@ -350,23 +356,51 @@ fn secrets_for_apply(
     if plan.encryption.is_none() {
         return Ok(None);
     }
-    let passphrase = match &encrypt.passphrase_file {
+    let mut passphrase = match &encrypt.passphrase_file {
         Some(path) => {
-            let passphrase = passphrase::read_from_file(path)?;
-            passphrase::validate(&passphrase, encrypt.short_passphrase)?;
+            let mut passphrase = passphrase::read_from_file(path)?;
+            if let Err(err) = passphrase::validate(&passphrase, encrypt.short_passphrase) {
+                passphrase::zeroize_bytes(&mut passphrase);
+                return Err(err);
+            }
             passphrase
         }
         None => {
-            let passphrase = passphrase::prompt()?;
-            passphrase::validate(&passphrase, encrypt.short_passphrase)?;
+            let mut passphrase = passphrase::prompt()?;
+            if let Err(err) = passphrase::validate(&passphrase, encrypt.short_passphrase) {
+                passphrase::zeroize_bytes(&mut passphrase);
+                return Err(err);
+            }
             passphrase
         }
     };
-    let recovery = passphrase::new_recovery_key()?;
-    let disk_key = (plan.mode == crate::types::InstallMode::Ab)
+    let mut recovery = match passphrase::new_recovery_key() {
+        Ok(r) => r,
+        Err(err) => {
+            passphrase::zeroize_bytes(&mut passphrase);
+            return Err(err);
+        }
+    };
+    let mut disk_key = match (plan.mode == crate::types::InstallMode::Ab)
         .then(|| passphrase::random_bytes(passphrase::DISK_KEY_LEN))
-        .transpose()?;
-    passphrase::write_run_files(&plan.disk.path, &passphrase, &recovery, disk_key.as_deref())?;
+        .transpose()
+    {
+        Ok(k) => k,
+        Err(err) => {
+            passphrase::zeroize_bytes(&mut passphrase);
+            passphrase::zeroize_bytes(&mut recovery);
+            return Err(err);
+        }
+    };
+    let res = passphrase::write_run_files(&plan.disk.path, &passphrase, &recovery, disk_key.as_deref());
+    passphrase::zeroize_bytes(&mut passphrase);
+    if let Some(ref mut key) = disk_key {
+        passphrase::zeroize_bytes(key);
+    }
+    if let Err(err) = res {
+        passphrase::zeroize_bytes(&mut recovery);
+        return Err(err);
+    }
     Ok(Some(Secrets { recovery }))
 }
 
@@ -381,16 +415,14 @@ fn passphrase_file_advice(encrypt: &crate::cli::EncryptArgs) -> Vec<String> {
 }
 
 /// Read and check the passphrase file of a dry run (no secrets are kept).
-fn passphrase_for_dry_run(encrypt: &crate::cli::EncryptArgs) -> Result<Option<Vec<u8>>> {
-    encrypt
-        .passphrase_file
-        .as_deref()
-        .map(|path| {
-            let passphrase = passphrase::read_from_file(path)?;
-            passphrase::validate(&passphrase, encrypt.short_passphrase)?;
-            Ok(passphrase)
-        })
-        .transpose()
+fn passphrase_for_dry_run(encrypt: &crate::cli::EncryptArgs) -> Result<()> {
+    if let Some(path) = encrypt.passphrase_file.as_deref() {
+        let mut passphrase = passphrase::read_from_file(path)?;
+        let res = passphrase::validate(&passphrase, encrypt.short_passphrase);
+        passphrase::zeroize_bytes(&mut passphrase);
+        res?;
+    }
+    Ok(())
 }
 
 /// The plan's encrypted partitions as handoff devices, in summary order.
@@ -448,7 +480,7 @@ fn rollback(mut err: RecpartError, activated: &[Activated]) -> RecpartError {
                 // A mapping that was never opened (or is busy) fails here;
                 // the mounts are already gone, so there is nothing to save.
                 let _ = std::process::Command::new("cryptsetup")
-                    .args(["close", mapper])
+                    .args(["close", "--", mapper])
                     .output();
             }
             Activated::Mount(target) | Activated::Swap(target) => {
@@ -457,7 +489,7 @@ fn rollback(mut err: RecpartError, activated: &[Activated]) -> RecpartError {
                     _ => "swapoff",
                 };
                 undone.push(target.clone());
-                match Command::new(program).arg(target).output() {
+                match Command::new(program).args(["--", target]).output() {
                     Ok(output) if output.status.success() => {}
                     Ok(output) => failed.push(format!(
                         "{target} ({})",
@@ -512,6 +544,7 @@ fn format_command(change: &PartitionChange) -> Option<ExecutionAction> {
     let label = after.fs_label.as_deref().filter(|l| !l.is_empty());
     let (program, args) = fs.mkfs(label);
     let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    args.push("--");
     args.push(&change.device);
     Some(run(Phase::Format, program, &args))
 }
@@ -561,6 +594,7 @@ fn luks_actions(
             label,
             "--key-file",
             &key_file,
+            "--",
             device,
         ],
     )];
@@ -583,6 +617,7 @@ fn luks_actions(
                 "pbkdf2",
                 "--pbkdf-force-iterations",
                 "1000",
+                "--",
                 device,
                 &disk_key,
             ],
@@ -602,6 +637,7 @@ fn luks_actions(
                 "4",
                 "--iter-time",
                 "2000",
+                "--",
                 device,
                 &recovery,
             ],
@@ -621,6 +657,7 @@ fn luks_actions(
                 "4",
                 "--iter-time",
                 "2000",
+                "--",
                 device,
                 &recovery,
             ],
@@ -639,6 +676,7 @@ fn luks_actions(
         .and_then(|after| after.fs_label.as_deref())
         .filter(|l| !l.is_empty());
     let (program, mut args) = Filesystem::Ext4.mkfs(fs_label);
+    args.push("--".to_string());
     args.push(format!("/dev/mapper/{mapper}"));
     actions.push(ExecutionAction::Run {
         phase: Phase::Format,
@@ -665,14 +703,14 @@ fn resize_actions(change: &PartitionChange) -> Vec<ExecutionAction> {
     match tool {
         ResizeTool::Ext => {
             let size = format!("{}M", after.size_bytes / MIB);
-            let mut fsck = run(Phase::Resize, "e2fsck", &["-f", "-p", device]);
+            let mut fsck = run(Phase::Resize, "e2fsck", &["-f", "-p", "--", device]);
             if let ExecutionAction::Run { ok, .. } = &mut fsck {
                 *ok = E2FSCK_OK;
             }
             let resize = if shrink {
-                run(Phase::Resize, "resize2fs", &[device, &size])
+                run(Phase::Resize, "resize2fs", &["--", device, &size])
             } else {
-                run(Phase::Resize, "resize2fs", &[device])
+                run(Phase::Resize, "resize2fs", &["--", device])
             };
             vec![fsck, resize]
         }
@@ -682,9 +720,11 @@ fn resize_actions(change: &PartitionChange) -> Vec<ExecutionAction> {
             let size_args: Vec<&str> = if shrink { vec!["--size", &bytes] } else { vec![] };
             let mut test = vec!["--no-action", "--no-progress-bar"];
             test.extend(&size_args);
+            test.push("--");
             test.push(device);
             let mut real = vec!["--no-progress-bar"];
             real.extend(&size_args);
+            real.push("--");
             real.push(device);
             let mut resize = run(Phase::Resize, "ntfsresize", &real);
             if let ExecutionAction::Run { stdin, .. } = &mut resize {
@@ -810,17 +850,17 @@ fn build_apply_actions_grouped(plan: &PartitionPlan, mount_root: &Path) -> Struc
     let mut pre = Vec::new();
     if plan.wipes_disk {
         // No --force: wipefs then refuses devices that are busy.
-        pre.push(run(Phase::Partition, "wipefs", &["-a", &disk]));
+        pre.push(run(Phase::Partition, "wipefs", &["-a", "--", &disk]));
     }
     pre.extend(resized(false));
     let mut sfdisk = if plan.wipes_disk {
-        run(Phase::Partition, "sfdisk", &["--lock=yes", &disk])
+        run(Phase::Partition, "sfdisk", &["--lock=yes", "--", &disk])
     } else {
         // Editing a table: keep every signature on the disk and its partitions.
         run(
             Phase::Partition,
             "sfdisk",
-            &["--lock=yes", "--wipe", "never", "--wipe-partitions", "never", &disk],
+            &["--lock=yes", "--wipe", "never", "--wipe-partitions", "never", "--", &disk],
         )
     };
     if let ExecutionAction::Run { stdin, .. } = &mut sfdisk {
@@ -904,9 +944,9 @@ fn build_apply_actions_grouped(plan: &PartitionPlan, mount_root: &Path) -> Struc
     if let Some(file) = &plan.swap_file {
         let path = in_sysroot(&file.path).to_string_lossy().to_string();
         let size = format!("{}MiB", file.size_mb);
-        post.push(run(Phase::Swap, "fallocate", &["-l", &size, &path]));
-        post.push(run(Phase::Swap, "chmod", &["600", &path]));
-        post.push(run(Phase::Swap, "mkswap", &[&path]));
+        post.push(run(Phase::Swap, "fallocate", &["-l", &size, "--", &path]));
+        post.push(run(Phase::Swap, "chmod", &["600", "--", &path]));
+        post.push(run(Phase::Swap, "mkswap", &["--", &path]));
         post.push(ExecutionAction::Swapon { target: path });
     }
 
@@ -1002,6 +1042,7 @@ fn run_action(
                 mount.arg("-o").arg(options);
             }
             let output = mount
+                .arg("--")
                 .arg(device)
                 .arg(target)
                 .output()
@@ -1017,7 +1058,7 @@ fn run_action(
         }
         ExecutionAction::Swapon { target } => {
             let output = Command::new("swapon")
-                .arg(target)
+                .args(["--", target])
                 .output()
                 .map_err(|err| fail(Phase::Swap, "swapon starts".to_string(), err.to_string()))?;
             record.status = output.status.code();
@@ -1041,7 +1082,7 @@ fn run_action(
                 cmd.args(["--key-slot", &slot.to_string()]);
             }
             let output = cmd
-                .args(["--key-file", key_file, partition, mapper])
+                .args(["--key-file", key_file, "--", partition, mapper])
                 .output()
                 .map_err(|err| {
                     fail(
@@ -1066,6 +1107,36 @@ fn run_action(
             stdin,
             ok,
         } => {
+            // Create the swap file exclusively with mode 0600 (no symlink follow)
+            // BEFORE running fallocate so it is never world-readable.
+            if *phase == Phase::Swap && program == "fallocate" {
+                if let Some(swap_path) = args.last() {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    let swap_file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .mode(0o600)
+                        .open(swap_path)
+                        .map_err(|err| {
+                            fail(
+                                Phase::Swap,
+                                format!("swap file '{swap_path}' created with mode 0600"),
+                                err.to_string(),
+                            )
+                        })?;
+                    swap_file
+                        .set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|err| {
+                            let _ = fs::remove_file(swap_path);
+                            fail(
+                                Phase::Swap,
+                                format!("swap file '{swap_path}' keeps mode 0600"),
+                                err.to_string(),
+                            )
+                        })?;
+                }
+            }
             let mut cmd = Command::new(program);
             cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
             if stdin.is_some() {
@@ -1186,6 +1257,7 @@ impl ExecutionAction {
                 args.extend([
                     "--key-file".to_string(),
                     key_file.clone(),
+                    "--".to_string(),
                     partition.clone(),
                     mapper.clone(),
                 ]);
@@ -1197,11 +1269,14 @@ impl ExecutionAction {
                     args.push("-o".to_string());
                     args.push(options.clone());
                 }
+                args.push("--".to_string());
                 args.push(device.clone());
                 args.push(target.to_string_lossy().to_string());
                 ("mount".to_string(), args)
             }
-            ExecutionAction::Swapon { target } => ("swapon".to_string(), vec![target.clone()]),
+            ExecutionAction::Swapon { target } => {
+                ("swapon".to_string(), vec!["--".to_string(), target.clone()])
+            }
         }
     }
 

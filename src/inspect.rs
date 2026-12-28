@@ -108,7 +108,7 @@ pub fn inspect_disk(path: &Path) -> Result<InspectResult> {
     let disk = query_disk(path)?;
     let device = disk.target.path.to_string_lossy().to_string();
     let stdout = lsblk(
-        &["-J", "-b", "-l", "-o", PART_COLUMNS, &device],
+        &["-J", "-b", "-l", "-o", PART_COLUMNS, "--", &device],
         "describe the disk's partitions",
     )?;
     let listed: LsblkList = serde_json::from_str(&stdout).map_err(|err| {
@@ -225,7 +225,7 @@ fn unreadable(tool: &str, disk: &Path, observed: String) -> RecpartError {
 /// (not root): then lsblk's view is all there is.
 fn read_wipefs(disk: &Path) -> Result<Option<Vec<DiskSignature>>> {
     let output = match Command::new("wipefs")
-        .args(["--no-act", "--json"])
+        .args(["--no-act", "--json", "--"])
         .arg(disk)
         .env("LC_ALL", "C")
         .output()
@@ -535,7 +535,7 @@ fn partition_info(
 /// or cannot open the disk (not root), so lsblk's view is used.
 fn read_sfdisk(disk: &Path) -> Result<Option<SfdiskTable>> {
     let output = Command::new("sfdisk")
-        .arg("--json")
+        .args(["--json", "--"])
         .arg(disk)
         .output()
         .map_err(|err| unreadable("sfdisk", disk, err.to_string()))?;
@@ -580,7 +580,12 @@ fn gpt_attrs_from_flags(flags: &str) -> Option<String> {
 /// when the device is unreadable (not root) or there is no probe for it.
 fn probe_free_bytes(filesystem: Option<&str>, device: &str) -> Option<u64> {
     let run = |program: &str, args: &[&str]| -> Option<String> {
-        let output = Command::new(program).args(args).arg(device).output().ok()?;
+        let output = Command::new(program)
+            .args(args)
+            .arg("--")
+            .arg(device)
+            .output()
+            .ok()?;
         // `fsck.fat -n` ends with 1 when it would correct something (a
         // filesystem not cleanly unmounted), and still prints the counts.
         let dirty_fat = program == "fsck.fat" && output.status.code() == Some(1);
