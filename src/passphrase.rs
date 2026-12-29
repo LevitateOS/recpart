@@ -182,9 +182,9 @@ fn on_memory_fs(path: &Path) -> bool {
         Ok(cpath) => cpath,
         Err(_) => return false,
     };
-    // SAFETY: statfs only reads into `buf`.
-    let mut buf: libc::statfs64 = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs64(cpath.as_ptr(), &mut buf) } != 0 {
+    // SAFETY: statfs only writes into `buf` (already 64-bit on x86_64 glibc and musl).
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut buf) } != 0 {
         return false;
     }
     buf.f_type as u64 == TMPFS_MAGIC || buf.f_type as u64 == RAMFS_MAGIC
