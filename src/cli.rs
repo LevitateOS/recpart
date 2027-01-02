@@ -327,15 +327,28 @@ fn invalid_layout(path: &std::path::Path, observed: String) -> RecpartError {
     )
 }
 
-fn read_layout(path: &std::path::Path) -> Result<ManualLayout> {
-    let text = if path.as_os_str() == "-" {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-            .map_err(|err| invalid_layout(path, err.to_string()))?;
-        text
+const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_json(path: &std::path::Path) -> std::result::Result<String, String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    let reader: Box<dyn std::io::Read> = if path.as_os_str() == "-" {
+        Box::new(std::io::stdin())
     } else {
-        std::fs::read_to_string(path).map_err(|err| invalid_layout(path, err.to_string()))?
+        Box::new(std::fs::File::open(path).map_err(|e| e.to_string())?)
     };
+    reader
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_JSON_BYTES {
+        return Err(format!("exceeds maximum JSON size of {MAX_JSON_BYTES} bytes"));
+    }
+    Ok(text)
+}
+
+fn read_layout(path: &std::path::Path) -> Result<ManualLayout> {
+    let text = read_bounded_json(path).map_err(|err| invalid_layout(path, err))?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|err| invalid_layout(path, err.to_string()))?;
     let actions = value.get("actions").and_then(|a| a.as_array());
@@ -442,7 +455,7 @@ fn read_expected_plan(path: &std::path::Path) -> Result<serde_json::Value> {
             "Pass the file 'recpart plan ... --json' printed for this disk and arguments.",
         )
     };
-    let text = std::fs::read_to_string(path).map_err(|err| invalid(err.to_string()))?;
+    let text = read_bounded_json(path).map_err(invalid)?;
     let expected: serde_json::Value = serde_json::from_str(&text).map_err(|err| invalid(err.to_string()))?;
     if !expected.is_object() {
         return Err(invalid("the JSON is not an object".to_string()));

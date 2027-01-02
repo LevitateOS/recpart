@@ -477,11 +477,17 @@ fn rollback(mut err: RecpartError, activated: &[Activated]) -> RecpartError {
         match item {
             Activated::Mapper(mapper) => {
                 undone.push(mapper.clone());
-                // A mapping that was never opened (or is busy) fails here;
-                // the mounts are already gone, so there is nothing to save.
-                let _ = std::process::Command::new("cryptsetup")
+                match Command::new("cryptsetup")
                     .args(["close", "--", mapper])
-                    .output();
+                    .output()
+                {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => failed.push(format!(
+                        "{mapper} ({})",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )),
+                    Err(e) => failed.push(format!("{mapper} ({e})")),
+                }
             }
             Activated::Mount(target) | Activated::Swap(target) => {
                 let program = match item {
@@ -503,13 +509,13 @@ fn rollback(mut err: RecpartError, activated: &[Activated]) -> RecpartError {
 
     if failed.is_empty() {
         err.observed = format!(
-            "{}; rolled back mounts: {}",
+            "{}; rolled back: {}",
             err.observed,
             undone.join(", ")
         );
     } else {
         err.observed = format!(
-            "{}; rollback could not unmount: {}",
+            "{}; rollback could not undo: {}",
             err.observed,
             failed.join(", ")
         );
@@ -1152,11 +1158,23 @@ fn run_action(
             }
             let output = child
                 .wait_with_output()
-                .map_err(|err| fail(*phase, format!("{program} exits cleanly"), err.to_string()))?;
+                .map_err(|err| {
+                    if *phase == Phase::Swap && program == "fallocate" {
+                        if let Some(swap_path) = args.last() {
+                            let _ = fs::remove_file(swap_path);
+                        }
+                    }
+                    fail(*phase, format!("{program} exits cleanly"), err.to_string())
+                })?;
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let status = output.status.code().unwrap_or(-1);
             if !ok.contains(&status) {
+                if *phase == Phase::Swap && program == "fallocate" {
+                    if let Some(swap_path) = args.last() {
+                        let _ = fs::remove_file(swap_path);
+                    }
+                }
                 return Err(fail(
                     *phase,
                     format!("{program} exits with status 0"),

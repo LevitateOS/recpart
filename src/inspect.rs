@@ -340,7 +340,19 @@ pub fn load_inventory(path: &Path) -> Result<InspectResult> {
             "Record one with 'recpart inspect --disk <disk> --json > inventory.json'.",
         )
     };
-    let text = fs::read_to_string(path).map_err(|err| fail(err.to_string()))?;
+    const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
+    let text = {
+        use std::io::Read as _;
+        let file = fs::File::open(path).map_err(|err| fail(err.to_string()))?;
+        let mut s = String::new();
+        file.take(MAX_JSON_BYTES + 1)
+            .read_to_string(&mut s)
+            .map_err(|err| fail(err.to_string()))?;
+        if s.len() as u64 > MAX_JSON_BYTES {
+            return Err(fail(format!("exceeds maximum JSON size of {MAX_JSON_BYTES} bytes")));
+        }
+        s
+    };
     let inventory: InspectResult = serde_json::from_str(&text).map_err(|err| fail(err.to_string()))?;
     if inventory.schema_version != INSPECT_SCHEMA_VERSION {
         return Err(fail(format!(
